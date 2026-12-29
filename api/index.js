@@ -33776,6 +33776,12 @@ var init_config = __esm({
       stargate: {
         key: process.env.STARGATE_API_KEY ?? "",
         base: process.env.STARGATE_BASE ?? "https://stargate.infobelpro.com"
+      },
+      assessmentAi: {
+        baseUrl: process.env.ASSESSMENT_AI_BASE_URL?.replace(/\/+$/, "") ?? "",
+        apiKey: process.env.ASSESSMENT_AI_API_KEY ?? "",
+        model: process.env.ASSESSMENT_AI_MODEL ?? "",
+        timeoutMs: Number.isFinite(Number(process.env.ASSESSMENT_AI_TIMEOUT_MS)) ? Math.min(6e4, Math.max(1e3, Number(process.env.ASSESSMENT_AI_TIMEOUT_MS))) : 25e3
       }
     };
     smtpReady = () => !!(config.smtp.host && config.smtp.user && config.smtp.pass);
@@ -39540,6 +39546,7 @@ CREATE TABLE IF NOT EXISTS pro_profiles (
   city             TEXT,
   service_area     TEXT,
   years_experience INTEGER,
+  specializations  TEXT NOT NULL DEFAULT '[]',
   phone            TEXT,
   whatsapp         TEXT,
   website          TEXT,
@@ -39564,6 +39571,16 @@ CREATE TABLE IF NOT EXISTS pro_posts (
   created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_pro_posts_pro ON pro_posts(pro_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pro_post_images (
+  id           TEXT PRIMARY KEY,
+  post_id      TEXT NOT NULL REFERENCES pro_posts(id) ON DELETE CASCADE,
+  stage        TEXT NOT NULL DEFAULT 'gallery', -- before | after | gallery
+  content_type TEXT NOT NULL,
+  content_b64  TEXT NOT NULL,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_pro_post_images_post ON pro_post_images(post_id, created_at);
 
 CREATE TABLE IF NOT EXISTS pro_credentials (
   id            TEXT PRIMARY KEY,
@@ -39621,6 +39638,30 @@ CREATE TABLE IF NOT EXISTS saved_pros (
   pro_id     TEXT NOT NULL REFERENCES pro_profiles(id) ON DELETE CASCADE,
   created_at TEXT NOT NULL,
   PRIMARY KEY (user_id, pro_id)
+);
+
+CREATE TABLE IF NOT EXISTS pro_assessments (
+  id           TEXT PRIMARY KEY,
+  pro_id       TEXT NOT NULL REFERENCES pro_profiles(id) ON DELETE CASCADE,
+  questions    TEXT NOT NULL,
+  answers      TEXT,
+  started_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL,
+  submitted_at TEXT,
+  ai_score     INTEGER,
+  ai_feedback  TEXT,
+  ai_model     TEXT,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_pro_assessments_pro ON pro_assessments(pro_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pro_assessment_reviews (
+  id            TEXT PRIMARY KEY,
+  assessment_id TEXT NOT NULL UNIQUE REFERENCES pro_assessments(id) ON DELETE CASCADE,
+  reviewer_id   TEXT NOT NULL REFERENCES users(id),
+  score         INTEGER NOT NULL,
+  note          TEXT NOT NULL,
+  reviewed_at   TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS logcluster_pages (
@@ -39809,7 +39850,8 @@ var init_db = __esm({
       { table: "cvs", column: "public", ddl: "ALTER TABLE cvs ADD COLUMN public INTEGER NOT NULL DEFAULT 0" },
       { table: "cvs", column: "copyright", ddl: "ALTER TABLE cvs ADD COLUMN copyright TEXT" },
       // Higher As: credential review needs a scoped role, not a second account system
-      { table: "users", column: "role", ddl: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'" }
+      { table: "users", column: "role", ddl: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'" },
+      { table: "pro_profiles", column: "specializations", ddl: "ALTER TABLE pro_profiles ADD COLUMN specializations TEXT NOT NULL DEFAULT '[]'" }
     ];
     BOOT_SQL = [
       // pre-existing databases: the old index was global (source, external_id), which
@@ -100092,6 +100134,311 @@ var init_network = __esm({
   }
 });
 
+// src/services/assessment.service.ts
+function providerError(message = "The assessment service could not complete this request") {
+  return new AppError("AI_PROVIDER_FAILED", 502, message);
+}
+function canReview(user) {
+  const allowedEmails = String(process.env.ADMIN_EMAILS ?? "").split(",").map((email) => email.trim().toLowerCase()).filter(Boolean);
+  return String(user?.role ?? "member") === "admin" || allowedEmails.includes(String(user?.email ?? "").toLowerCase());
+}
+function parseQuestionSet(content) {
+  let value;
+  try {
+    value = JSON.parse(content.replace(/^```(?:json)?\s*|\s*```$/g, "").trim());
+  } catch {
+    throw providerError("The assessment service returned an invalid question set");
+  }
+  const items = value?.questions;
+  if (!Array.isArray(items) || items.length !== QUESTION_COUNT) {
+    throw providerError("The assessment service returned an incomplete question set");
+  }
+  return items.map((item, index) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw providerError("The assessment service returned a malformed question");
+    }
+    const q2 = item;
+    if (typeof q2.prompt !== "string" || q2.prompt.trim().length < 20 || q2.prompt.length > 700 || !Array.isArray(q2.choices) || q2.choices.length !== 4 || q2.choices.some((choice) => typeof choice !== "string" || choice.length > 300) || !Number.isInteger(q2.answer) || Number(q2.answer) < 0 || Number(q2.answer) > 3 || typeof q2.rationale !== "string" || q2.rationale.trim().length < 8 || q2.rationale.length > 600) {
+      throw providerError("The assessment service returned a malformed question");
+    }
+    return {
+      id: `q${index + 1}`,
+      category: typeof q2.category === "string" ? q2.category.trim().slice(0, 60) : "Practical knowledge",
+      prompt: q2.prompt.trim(),
+      choices: q2.choices.map((choice) => choice.trim()),
+      answer: Number(q2.answer),
+      rationale: q2.rationale.trim()
+    };
+  });
+}
+async function generateQuestions(trade, specializations) {
+  const { baseUrl, apiKey, model, timeoutMs } = config.assessmentAi;
+  if (!baseUrl || !apiKey || !model) {
+    throw new AppError("AI_NOT_CONFIGURED", 503, "AI assessment is not configured. Ask the platform administrator to configure the assessment provider.");
+  }
+  let endpoint;
+  try {
+    endpoint = new URL(`${baseUrl}/chat/completions`);
+    if (endpoint.protocol !== "https:" && endpoint.hostname !== "localhost" && endpoint.hostname !== "127.0.0.1") {
+      throw new Error("HTTPS required");
+    }
+  } catch {
+    throw new AppError("AI_NOT_CONFIGURED", 503, "The assessment AI endpoint must be a valid HTTPS URL");
+  }
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(timeoutMs),
+    body: JSON.stringify({
+      model,
+      temperature: 0.8,
+      response_format: { type: "json_object" },
+      messages: [
+        {
+          role: "system",
+          content: `Create a fair professional knowledge assessment. Return only a JSON object with a questions array. Return exactly ${QUESTION_COUNT} original multiple-choice questions. Each item must have prompt, category, choices (exactly four distinct strings), answer (zero-based integer), and rationale. Questions must test safe practical judgment, technical understanding, and troubleshooting in realistic work scenarios. Avoid trick questions, personal data, local legal claims, and facts that depend on a specific brand. Do not repeat a known question verbatim.`
+        },
+        {
+          role: "user",
+          content: JSON.stringify({ trade, specializations, variation: newId() })
+        }
+      ]
+    })
+  }).catch((error2) => {
+    if (error2 instanceof DOMException && error2.name === "TimeoutError") {
+      throw providerError("The assessment AI provider timed out. Please try again.");
+    }
+    throw providerError();
+  });
+  if (!response.ok) {
+    console.error(`[assessment] provider returned HTTP ${response.status}`);
+    throw providerError();
+  }
+  const payload = await response.json().catch(() => null);
+  const content = payload?.choices?.[0]?.message?.content;
+  if (typeof content !== "string") throw providerError("The assessment AI provider returned no question content");
+  return parseQuestionSet(content);
+}
+function publicQuestions(questions) {
+  return questions.map(({ id, category, prompt, choices }) => ({ id, category, prompt, choices }));
+}
+async function proForUser(userId) {
+  const pro = await get("SELECT id, trade, specializations FROM pro_profiles WHERE user_id = ?", userId);
+  if (!pro) throw validation("Create a professional profile before starting an assessment");
+  return pro;
+}
+async function currentAssessment(userId) {
+  const pro = await proForUser(userId);
+  const row = await get("SELECT * FROM pro_assessments WHERE pro_id = ? ORDER BY created_at DESC LIMIT 1", pro.id);
+  if (!row) return { attempt: null };
+  const review = await get("SELECT score, note, reviewed_at FROM pro_assessment_reviews WHERE assessment_id = ?", row.id);
+  const questions = parseJson(row.questions, []);
+  const answers = parseJson(row.answers, {});
+  const isActive = !row.submitted_at && Date.parse(row.expires_at) > Date.now();
+  return {
+    attempt: {
+      id: row.id,
+      status: row.submitted_at ? "submitted" : isActive ? "in_progress" : "expired",
+      started_at: row.started_at,
+      expires_at: row.expires_at,
+      submitted_at: row.submitted_at,
+      questions: isActive ? publicQuestions(questions) : [],
+      score: row.ai_score,
+      feedback: row.ai_feedback,
+      answers: row.submitted_at ? answers : void 0,
+      review: review ? { score: review.score, note: review.note, reviewed_at: review.reviewed_at } : null,
+      competency_score: review && row.ai_score != null ? Math.round((Number(row.ai_score) + Number(review.score)) / 2) : null,
+      question_review: row.submitted_at ? questions.map((q2) => ({
+        id: q2.id,
+        selected: answers[q2.id] ?? null,
+        correct: q2.answer,
+        rationale: q2.rationale
+      })) : void 0
+    }
+  };
+}
+async function startAssessment(userId) {
+  const pro = await proForUser(userId);
+  const previous = await get(
+    "SELECT * FROM pro_assessments WHERE pro_id = ? AND submitted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    pro.id
+  );
+  if (previous && Date.parse(previous.expires_at) > Date.now()) {
+    return {
+      id: previous.id,
+      started_at: previous.started_at,
+      expires_at: previous.expires_at,
+      duration_seconds: TIME_LIMIT_MS / 1e3,
+      questions: publicQuestions(parseJson(previous.questions, [])),
+      resumed: true
+    };
+  }
+  const specializations = parseJson(pro.specializations, []);
+  const questions = await generateQuestions(pro.trade, specializations);
+  const now = /* @__PURE__ */ new Date();
+  const id = newId();
+  const expiresAt = new Date(now.getTime() + TIME_LIMIT_MS).toISOString();
+  await run(
+    `INSERT INTO pro_assessments (id, pro_id, questions, started_at, expires_at, ai_model, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    id,
+    pro.id,
+    JSON.stringify(questions),
+    now.toISOString(),
+    expiresAt,
+    config.assessmentAi.model,
+    now.toISOString()
+  );
+  return {
+    id,
+    started_at: now.toISOString(),
+    expires_at: expiresAt,
+    duration_seconds: TIME_LIMIT_MS / 1e3,
+    questions: publicQuestions(questions),
+    resumed: false
+  };
+}
+async function submitAssessment(userId, assessmentId, submitted) {
+  const pro = await proForUser(userId);
+  const row = await get("SELECT * FROM pro_assessments WHERE id = ? AND pro_id = ?", assessmentId, pro.id);
+  if (!row) throw notFound("Assessment");
+  if (row.submitted_at) throw conflict("This assessment has already been submitted");
+  if (Date.parse(row.expires_at) < Date.now()) throw conflict("The 10-minute assessment time limit has expired");
+  const questions = parseJson(row.questions, []);
+  const validIds = new Set(questions.map((q2) => q2.id));
+  if (submitted.some((answer) => !validIds.has(answer.question_id))) throw validation("An answer refers to an unknown question");
+  const answers = {};
+  for (const answer of submitted) {
+    if (Object.prototype.hasOwnProperty.call(answers, answer.question_id)) throw validation("Each question can only have one answer");
+    answers[answer.question_id] = answer.answer;
+  }
+  const correctCount = questions.filter((q2) => answers[q2.id] === q2.answer).length;
+  const score = Math.round(correctCount / questions.length * 100);
+  const feedback = score >= 90 ? "Strong result on this generated knowledge check. It is not, by itself, proof of professional competence." : score >= 70 ? "Good foundation with a few areas to revisit. This result is not, by itself, proof of professional competence." : score >= 50 ? "Some answers show a foundation; review the explanations before retaking. This result is not proof of professional competence." : "Use the explanations as a study guide and try again later. This result is not proof of professional competence.";
+  const submittedAt = nowIso();
+  const changed = await run(
+    `UPDATE pro_assessments SET answers = ?, submitted_at = ?, ai_score = ?, ai_feedback = ?
+     WHERE id = ? AND pro_id = ? AND submitted_at IS NULL AND expires_at >= ?`,
+    JSON.stringify(answers),
+    submittedAt,
+    score,
+    feedback,
+    assessmentId,
+    pro.id,
+    submittedAt
+  );
+  if (!changed) throw conflict("The assessment has already been submitted or its time limit expired");
+  return {
+    id: assessmentId,
+    score,
+    feedback,
+    submitted_at: submittedAt,
+    question_review: questions.map((q2) => ({
+      id: q2.id,
+      selected: answers[q2.id] ?? null,
+      correct: q2.answer,
+      rationale: q2.rationale
+    }))
+  };
+}
+async function assessmentQueue(userId) {
+  const reviewer = await get("SELECT id, email, role FROM users WHERE id = ?", userId);
+  if (!canReview(reviewer)) {
+    throw forbidden("FORBIDDEN", "Only a platform reviewer can evaluate assessments");
+  }
+  const rows = await all(
+    `SELECT a.id, a.pro_id, a.questions, a.answers, a.ai_score, a.ai_feedback, a.submitted_at, p.display_name, p.trade
+     FROM pro_assessments a
+     JOIN pro_profiles p ON p.id = a.pro_id
+     LEFT JOIN pro_assessment_reviews r ON r.assessment_id = a.id
+     WHERE a.submitted_at IS NOT NULL AND r.id IS NULL
+     ORDER BY a.submitted_at ASC`
+  );
+  return {
+    items: rows.map((row) => ({
+      id: row.id,
+      pro_id: row.pro_id,
+      pro_name: row.display_name,
+      trade: row.trade,
+      ai_score: row.ai_score,
+      ai_feedback: row.ai_feedback,
+      submitted_at: row.submitted_at,
+      responses: parseJson(row.questions, []).map((question) => ({
+        category: question.category,
+        prompt: question.prompt,
+        choices: question.choices,
+        selected: parseJson(row.answers, {})[question.id] ?? null,
+        correct: question.answer,
+        rationale: question.rationale
+      }))
+    }))
+  };
+}
+async function reviewAssessment(userId, assessmentId, score, note) {
+  const reviewer = await get("SELECT id, email, role FROM users WHERE id = ?", userId);
+  if (!canReview(reviewer)) {
+    throw forbidden("FORBIDDEN", "Only a platform reviewer can evaluate assessments");
+  }
+  const row = await get(
+    `SELECT a.*, p.user_id FROM pro_assessments a
+     JOIN pro_profiles p ON p.id = a.pro_id WHERE a.id = ?`,
+    assessmentId
+  );
+  if (!row || !row.submitted_at) throw notFound("Submitted assessment");
+  if (row.user_id === userId) throw forbidden("FORBIDDEN", "A reviewer cannot evaluate their own assessment");
+  const existing = await get("SELECT id FROM pro_assessment_reviews WHERE assessment_id = ?", assessmentId);
+  if (existing) throw conflict("This assessment already has an expert evaluation");
+  const reviewedAt = nowIso();
+  await run(
+    `INSERT INTO pro_assessment_reviews (id, assessment_id, reviewer_id, score, note, reviewed_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    newId(),
+    assessmentId,
+    userId,
+    score,
+    note.trim(),
+    reviewedAt
+  );
+  return {
+    assessment_id: assessmentId,
+    ai_score: Number(row.ai_score),
+    expert_score: score,
+    competency_score: Math.round((Number(row.ai_score) + score) / 2),
+    reviewed_at: reviewedAt
+  };
+}
+async function publicCompetency(proId) {
+  const row = await get(
+    `SELECT a.ai_score, a.submitted_at, r.score AS expert_score, r.note AS expert_note, r.reviewed_at
+     FROM pro_assessments a
+     JOIN pro_assessment_reviews r ON r.assessment_id = a.id
+     WHERE a.pro_id = ? ORDER BY a.submitted_at DESC LIMIT 1`,
+    proId
+  );
+  if (!row) return null;
+  return {
+    score: Math.round((Number(row.ai_score) + Number(row.expert_score)) / 2),
+    ai_score: Number(row.ai_score),
+    expert_score: Number(row.expert_score),
+    expert_note: row.expert_note,
+    assessed_at: row.submitted_at,
+    reviewed_at: row.reviewed_at,
+    methodology: "50% AI-generated, answer-key-scored assessment + 50% independent JAMS expert evaluation."
+  };
+}
+var QUESTION_COUNT, TIME_LIMIT_MS;
+var init_assessment_service = __esm({
+  "src/services/assessment.service.ts"() {
+    "use strict";
+    init_errors2();
+    init_config();
+    init_db();
+    init_id();
+    QUESTION_COUNT = 8;
+    TIME_LIMIT_MS = 10 * 6e4;
+  }
+});
+
 // src/services/higher-as.service.ts
 function effectiveCredentialStatus(row) {
   if (row.status === "verified" && row.expires_on && String(row.expires_on) < today2()) return "expired";
@@ -100144,6 +100491,35 @@ async function proRow(proId) {
   const row = await get("SELECT * FROM pro_profiles WHERE id = ?", proId);
   if (!row) throw notFound("Professional");
   return row;
+}
+async function postsWithImages(rows) {
+  if (!rows.length) return [];
+  const images = await all(
+    `SELECT * FROM pro_post_images WHERE post_id IN (${rows.map(() => "?").join(",")}) ORDER BY created_at`,
+    ...rows.map((row) => row.id)
+  );
+  const byPost = /* @__PURE__ */ new Map();
+  for (const image of images) {
+    const list = byPost.get(image.post_id) ?? [];
+    list.push({
+      id: image.id,
+      stage: image.stage,
+      content_type: image.content_type,
+      url: projectImageUrl(image.id)
+    });
+    byPost.set(image.post_id, list);
+  }
+  return rows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    body: row.body,
+    kind: row.kind,
+    image_url: row.image_url,
+    tags: parseJson(row.tags, []),
+    auto_summary: row.auto_summary,
+    created_at: row.created_at,
+    images: byPost.get(row.id) ?? []
+  }));
 }
 async function ratingFor(proIds) {
   if (!proIds.length) return /* @__PURE__ */ new Map();
@@ -100332,16 +100708,8 @@ async function getPro(userId, proId) {
     has_contact: Boolean(p2.phone || p2.whatsapp),
     rating: rating ?? { avg: null, count: 0, verified: 0, distribution: [] },
     credentials: creds.map((c2) => isOwner || admin ? { ...publicCredential(c2), document_name: c2.document_name ?? null } : publicCredential(c2)),
-    posts: posts.map((x2) => ({
-      id: x2.id,
-      title: x2.title,
-      body: x2.body,
-      kind: x2.kind,
-      image_url: x2.image_url,
-      tags: parseJson(x2.tags, []),
-      auto_summary: x2.auto_summary,
-      created_at: x2.created_at
-    })),
+    specializations: parseJson(p2.specializations, []),
+    posts: await postsWithImages(posts),
     reviews: reviewRows.filter((r2) => !r2.hidden || isOwner || admin).map((r2) => ({
       id: r2.id,
       customer_name: r2.customer_name,
@@ -100361,8 +100729,14 @@ async function getPro(userId, proId) {
     can_review: !!openEngagement && !myReview,
     reviewable_engagement: openEngagement ? { id: openEngagement.id, title: openEngagement.title } : null,
     my_review: myReview ? { id: myReview.id, rating: myReview.rating, body: myReview.body } : null,
-    is_admin: admin
+    is_admin: admin,
+    competency: await publicCompetency(proId)
   };
+}
+async function getPublicPro(proId) {
+  const profile = await getPro("", proId);
+  const { user_id, saved, is_owner, can_review, reviewable_engagement, my_review, is_admin, ...publicProfile } = profile;
+  return publicProfile;
 }
 async function proContact(userId, proId) {
   const p2 = await proRow(proId);
@@ -100400,13 +100774,14 @@ async function upsertMyPro(userId, body) {
     body.available === false ? 0 : 1,
     body.day_rate_min ?? null,
     body.day_rate_max ?? null,
-    body.currency?.slice(0, 8) || "NGN"
+    body.currency?.slice(0, 8) || "NGN",
+    JSON.stringify([...new Set((body.specializations ?? []).map((s2) => String(s2).trim()).filter(Boolean))].slice(0, 16))
   ];
   if (existing) {
     await run(
       `UPDATE pro_profiles SET display_name = ?, trade = ?, headline = ?, summary = ?, city = ?, service_area = ?,
        years_experience = ?, phone = ?, whatsapp = ?, website = ?, available = ?, day_rate_min = ?, day_rate_max = ?,
-       currency = ?, updated_at = ? WHERE id = ?`,
+       currency = ?, specializations = ?, updated_at = ? WHERE id = ?`,
       ...values,
       now,
       existing.id
@@ -100416,8 +100791,8 @@ async function upsertMyPro(userId, body) {
   const id = newId();
   await run(
     `INSERT INTO pro_profiles (id, user_id, display_name, trade, headline, summary, city, service_area, years_experience,
-      phone, whatsapp, website, available, day_rate_min, day_rate_max, currency, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      phone, whatsapp, website, available, day_rate_min, day_rate_max, currency, specializations, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id,
     userId,
     ...values,
@@ -100428,18 +100803,19 @@ async function upsertMyPro(userId, body) {
 }
 async function myPro(userId) {
   const p2 = await get("SELECT * FROM pro_profiles WHERE user_id = ?", userId);
-  if (!p2) return { profile: null, trades: TRADES, credentials: [], posts: [], reviews: [], engagements: [] };
-  const [creds, posts, reviews, engagements] = await Promise.all([
+  if (!p2) return { profile: null, trades: TRADES, credentials: [], posts: [], reviews: [], engagements: [], assessment: null };
+  const [creds, posts, reviews, engagements, currentAttempt] = await Promise.all([
     all("SELECT * FROM pro_credentials WHERE pro_id = ? ORDER BY created_at DESC", p2.id),
     all("SELECT * FROM pro_posts WHERE pro_id = ? ORDER BY created_at DESC", p2.id),
     all("SELECT * FROM pro_reviews WHERE pro_id = ? ORDER BY created_at DESC", p2.id),
-    all("SELECT * FROM pro_engagements WHERE pro_id = ? ORDER BY created_at DESC", p2.id)
+    all("SELECT * FROM pro_engagements WHERE pro_id = ? ORDER BY created_at DESC", p2.id),
+    currentAssessment(userId)
   ]);
   return {
     profile: await getPro(userId, p2.id),
     trades: TRADES,
     credentials: creds.map((c2) => ({ ...publicCredential(c2), document_name: c2.document_name ?? null })),
-    posts: posts.map((x2) => ({ id: x2.id, title: x2.title, body: x2.body, kind: x2.kind, image_url: x2.image_url, tags: parseJson(x2.tags, []), auto_summary: x2.auto_summary, created_at: x2.created_at })),
+    posts: await postsWithImages(posts),
     reviews: reviews.map((r2) => ({
       id: r2.id,
       customer_name: r2.customer_name,
@@ -100461,7 +100837,8 @@ async function myPro(userId) {
       confirmed_at: e2.confirmed_at,
       created_at: e2.created_at,
       awaiting_confirm: !e2.confirmed_at
-    }))
+    })),
+    assessment: currentAttempt.attempt
   };
 }
 async function createPost(userId, body) {
@@ -100471,7 +100848,28 @@ async function createPost(userId, body) {
   if (title.length < 3) throw validation("Give the post a title");
   const text = String(body.body ?? "").trim().slice(0, 4e3);
   const tags = (body.tags ?? []).map((t2) => String(t2).trim()).filter(Boolean).slice(0, 8);
+  const images = body.images ?? [];
+  if (images.length > 5) throw validation("A project can include up to five photos");
+  if (images.filter((image) => image.stage === "before").length > 1 || images.filter((image) => image.stage === "after").length > 1) {
+    throw validation("A project can include one before photo and one after photo");
+  }
+  const verifiedImages = images.map((image) => {
+    const bytes = Buffer.from(image.content_b64, "base64");
+    const isPng = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const isJpeg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
+    const isWebp = bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP";
+    const detectedType = isPng ? "image/png" : isJpeg ? "image/jpeg" : isWebp ? "image/webp" : null;
+    if (!detectedType || detectedType !== image.content_type) throw validation("Use a valid PNG, JPEG, or WebP project image");
+    if (bytes.length > 800 * 1024) throw new AppError("FILE_TOO_LARGE", 413, "Each project image must be under 800 KB");
+    if (!bytes.length) throw validation("An uploaded project image is empty");
+    return { ...image, content_b64: bytes.toString("base64"), content_type: detectedType };
+  });
+  if (verifiedImages.reduce((total, image) => total + Buffer.byteLength(image.content_b64, "base64"), 0) > 3500 * 1024) {
+    throw new AppError("FILE_TOO_LARGE", 413, "Project images must total under 3.5 MB");
+  }
   const id = newId();
+  const imageIds = verifiedImages.map(() => newId());
+  const coverId = verifiedImages.findIndex((image) => image.stage === "after") >= 0 ? imageIds[verifiedImages.findIndex((image) => image.stage === "after")] : imageIds[0];
   await run(
     `INSERT INTO pro_posts (id, pro_id, title, body, kind, image_url, tags, auto_summary, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -100480,12 +100878,25 @@ async function createPost(userId, body) {
     title.slice(0, 180),
     text,
     body.kind === "service" ? "service" : "work",
-    body.image_url?.trim() || null,
+    coverId ? projectImageUrl(coverId) : body.image_url?.trim() || null,
     JSON.stringify(tags),
     autoSummary(title, text, tags, p2.trade),
     nowIso()
   );
-  return get("SELECT * FROM pro_posts WHERE id = ?", id);
+  for (let index = 0; index < verifiedImages.length; index += 1) {
+    const image = verifiedImages[index];
+    await run(
+      "INSERT INTO pro_post_images (id, post_id, stage, content_type, content_b64, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      imageIds[index],
+      id,
+      image.stage,
+      image.content_type,
+      image.content_b64,
+      nowIso()
+    );
+  }
+  const post = await get("SELECT * FROM pro_posts WHERE id = ?", id);
+  return (await postsWithImages([post]))[0];
 }
 async function deletePost(userId, postId) {
   const row = await get(
@@ -100496,6 +100907,15 @@ async function deletePost(userId, postId) {
   if (!row) throw notFound("Post");
   await run("DELETE FROM pro_posts WHERE id = ?", postId);
   return { deleted: true };
+}
+async function publicProjectImage(imageId) {
+  const image = await get(
+    `SELECT i.content_type, i.content_b64 FROM pro_post_images i
+     JOIN pro_posts p ON p.id = i.post_id WHERE i.id = ?`,
+    imageId
+  );
+  if (!image) throw notFound("Project image");
+  return { content_type: image.content_type, content: Buffer.from(image.content_b64, "base64") };
 }
 async function submitCredential(userId, body) {
   const p2 = await get("SELECT * FROM pro_profiles WHERE user_id = ?", userId);
@@ -100719,13 +101139,14 @@ async function toggleSaved(userId, proId) {
   await run("INSERT INTO saved_pros (user_id, pro_id, created_at) VALUES (?, ?, ?)", userId, proId, nowIso());
   return { saved: true };
 }
-var TRADES, TRADE_LABEL, daysAgo, today2, slugExists;
+var TRADES, TRADE_LABEL, daysAgo, today2, projectImageUrl, slugExists;
 var init_higher_as_service = __esm({
   "src/services/higher-as.service.ts"() {
     "use strict";
     init_db();
     init_errors2();
     init_id();
+    init_assessment_service();
     TRADES = [
       { slug: "mechanic", label: "Mechanic" },
       { slug: "plumber", label: "Plumber" },
@@ -100746,12 +101167,13 @@ var init_higher_as_service = __esm({
       return (Date.now() - new Date(iso).getTime()) / 864e5;
     };
     today2 = () => (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    projectImageUrl = (imageId) => `/api/proxy/higher-as/public/images/${imageId}`;
     slugExists = (v2) => TRADES.some((t2) => t2.slug === v2);
   }
 });
 
 // src/routes/higher-as.ts
-var import_express9, str2, higherAsRouter, profileSchema2, postSchema, credentialSchema;
+var import_express9, str2, higherAsRouter, profileSchema2, postSchema, startAssessmentLimit, credentialSchema;
 var init_higher_as = __esm({
   "src/routes/higher-as.ts"() {
     "use strict";
@@ -100760,8 +101182,29 @@ var init_higher_as = __esm({
     init_envelope();
     init_security();
     init_higher_as_service();
+    init_assessment_service();
+    init_middleware();
     str2 = (v2) => typeof v2 === "string" && v2.trim() ? v2.trim() : void 0;
     higherAsRouter = (0, import_express9.Router)();
+    higherAsRouter.get("/public/images/:imageId", async (req, res, next) => {
+      try {
+        const image = await publicProjectImage(String(req.params.imageId));
+        res.setHeader("Content-Type", image.content_type);
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.send(image.content);
+      } catch (e2) {
+        next(e2);
+      }
+    });
+    higherAsRouter.get("/public/:id", async (req, res, next) => {
+      try {
+        res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+        ok(res, "Public professional portfolio", await getPublicPro(String(req.params.id)));
+      } catch (e2) {
+        next(e2);
+      }
+    });
     higherAsRouter.use(requireAuth);
     higherAsRouter.get("/feed", async (req, res, next) => {
       try {
@@ -100804,6 +101247,7 @@ var init_higher_as = __esm({
       phone: external_exports.string().max(40).optional(),
       whatsapp: external_exports.string().max(40).optional(),
       website: external_exports.string().max(300).optional(),
+      specializations: external_exports.array(external_exports.string().trim().min(1).max(80)).max(16).optional(),
       available: external_exports.boolean().optional(),
       day_rate_min: external_exports.number().int().nonnegative().optional(),
       day_rate_max: external_exports.number().int().nonnegative().optional(),
@@ -100845,6 +101289,13 @@ var init_higher_as = __esm({
       body: external_exports.string().max(4e3).optional(),
       kind: external_exports.enum(["work", "service"]).optional(),
       image_url: external_exports.string().max(600).optional(),
+      images: external_exports.array(
+        external_exports.object({
+          stage: external_exports.enum(["before", "after", "gallery"]),
+          content_type: external_exports.enum(["image/png", "image/jpeg", "image/webp"]),
+          content_b64: external_exports.string().min(1).max(11e5)
+        })
+      ).max(5).optional(),
       tags: external_exports.array(external_exports.string().max(40)).max(8).optional()
     });
     higherAsRouter.post("/posts", async (req, res, next) => {
@@ -100858,6 +101309,46 @@ var init_higher_as = __esm({
     higherAsRouter.delete("/posts/:id", async (req, res, next) => {
       try {
         ok(res, "Post removed", await deletePost(req.userId, String(req.params.id)));
+      } catch (e2) {
+        next(e2);
+      }
+    });
+    startAssessmentLimit = rateLimit("higher-as-assessment", 3, 60 * 6e4);
+    higherAsRouter.get("/assessment", async (req, res, next) => {
+      try {
+        ok(res, "Assessment status", await currentAssessment(req.userId));
+      } catch (e2) {
+        next(e2);
+      }
+    });
+    higherAsRouter.post("/assessment/start", startAssessmentLimit, async (req, res, next) => {
+      try {
+        ok(res, "Assessment ready", await startAssessment(req.userId));
+      } catch (e2) {
+        next(e2);
+      }
+    });
+    higherAsRouter.post("/assessment/:id/submit", async (req, res, next) => {
+      try {
+        const body = external_exports.object({
+          answers: external_exports.array(external_exports.object({ question_id: external_exports.string().min(1).max(20), answer: external_exports.number().int().min(0).max(3) })).max(8)
+        }).parse(req.body ?? {});
+        ok(res, "Assessment scored", await submitAssessment(req.userId, String(req.params.id), body.answers));
+      } catch (e2) {
+        next(e2);
+      }
+    });
+    higherAsRouter.get("/assessments/queue", async (req, res, next) => {
+      try {
+        ok(res, "Assessments awaiting expert review", await assessmentQueue(req.userId));
+      } catch (e2) {
+        next(e2);
+      }
+    });
+    higherAsRouter.post("/assessments/:id/review", async (req, res, next) => {
+      try {
+        const body = external_exports.object({ score: external_exports.number().int().min(0).max(100), note: external_exports.string().trim().min(10).max(1e3) }).parse(req.body ?? {});
+        ok(res, "Expert evaluation recorded", await reviewAssessment(req.userId, String(req.params.id), body.score, body.note));
       } catch (e2) {
         next(e2);
       }

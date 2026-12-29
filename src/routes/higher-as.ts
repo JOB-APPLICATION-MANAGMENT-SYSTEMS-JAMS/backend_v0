@@ -11,10 +11,35 @@ import { z } from "zod";
 import { ok } from "../core/envelope";
 import { requireAuth, type AuthedRequest } from "../core/security";
 import * as ha from "../services/higher-as.service";
+import * as assessment from "../services/assessment.service";
+import { rateLimit } from "../core/middleware";
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 
 export const higherAsRouter = Router();
+
+/* Public profiles and their published project images contain no contact details. */
+higherAsRouter.get("/public/images/:imageId", async (req, res, next) => {
+  try {
+    const image = await ha.publicProjectImage(String(req.params.imageId));
+    res.setHeader("Content-Type", image.content_type);
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.send(image.content);
+  } catch (e) {
+    next(e);
+  }
+});
+
+higherAsRouter.get("/public/:id", async (req, res, next) => {
+  try {
+    res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+    ok(res, "Public professional portfolio", await ha.getPublicPro(String(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
 higherAsRouter.use(requireAuth);
 
 /* ─────────────────────────────── feed ────────────────────────────────── */
@@ -65,6 +90,7 @@ const profileSchema = z.object({
   phone: z.string().max(40).optional(),
   whatsapp: z.string().max(40).optional(),
   website: z.string().max(300).optional(),
+  specializations: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
   available: z.boolean().optional(),
   day_rate_min: z.number().int().nonnegative().optional(),
   day_rate_max: z.number().int().nonnegative().optional(),
@@ -115,6 +141,16 @@ const postSchema = z.object({
   body: z.string().max(4000).optional(),
   kind: z.enum(["work", "service"]).optional(),
   image_url: z.string().max(600).optional(),
+  images: z
+    .array(
+      z.object({
+        stage: z.enum(["before", "after", "gallery"]),
+        content_type: z.enum(["image/png", "image/jpeg", "image/webp"]),
+        content_b64: z.string().min(1).max(1_100_000),
+      })
+    )
+    .max(5)
+    .optional(),
   tags: z.array(z.string().max(40)).max(8).optional(),
 });
 
@@ -130,6 +166,56 @@ higherAsRouter.post("/posts", async (req: AuthedRequest, res, next) => {
 higherAsRouter.delete("/posts/:id", async (req: AuthedRequest, res, next) => {
   try {
     ok(res, "Post removed", await ha.deletePost(req.userId!, String(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+/* ─────────────────────────── assessments ───────────────────────────── */
+
+const startAssessmentLimit = rateLimit("higher-as-assessment", 3, 60 * 60_000);
+
+higherAsRouter.get("/assessment", async (req: AuthedRequest, res, next) => {
+  try {
+    ok(res, "Assessment status", await assessment.currentAssessment(req.userId!));
+  } catch (e) {
+    next(e);
+  }
+});
+
+higherAsRouter.post("/assessment/start", startAssessmentLimit, async (req: AuthedRequest, res, next) => {
+  try {
+    ok(res, "Assessment ready", await assessment.startAssessment(req.userId!));
+  } catch (e) {
+    next(e);
+  }
+});
+
+higherAsRouter.post("/assessment/:id/submit", async (req: AuthedRequest, res, next) => {
+  try {
+    const body = z
+      .object({
+        answers: z.array(z.object({ question_id: z.string().min(1).max(20), answer: z.number().int().min(0).max(3) })).max(8),
+      })
+      .parse(req.body ?? {});
+    ok(res, "Assessment scored", await assessment.submitAssessment(req.userId!, String(req.params.id), body.answers));
+  } catch (e) {
+    next(e);
+  }
+});
+
+higherAsRouter.get("/assessments/queue", async (req: AuthedRequest, res, next) => {
+  try {
+    ok(res, "Assessments awaiting expert review", await assessment.assessmentQueue(req.userId!));
+  } catch (e) {
+    next(e);
+  }
+});
+
+higherAsRouter.post("/assessments/:id/review", async (req: AuthedRequest, res, next) => {
+  try {
+    const body = z.object({ score: z.number().int().min(0).max(100), note: z.string().trim().min(10).max(1000) }).parse(req.body ?? {});
+    ok(res, "Expert evaluation recorded", await assessment.reviewAssessment(req.userId!, String(req.params.id), body.score, body.note));
   } catch (e) {
     next(e);
   }

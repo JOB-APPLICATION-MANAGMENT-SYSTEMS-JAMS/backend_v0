@@ -39,6 +39,7 @@ const ENSURE_COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "cvs", column: "copyright", ddl: "ALTER TABLE cvs ADD COLUMN copyright TEXT" },
   // Higher As: credential review needs a scoped role, not a second account system
   { table: "users", column: "role", ddl: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'" },
+  { table: "pro_profiles", column: "specializations", ddl: "ALTER TABLE pro_profiles ADD COLUMN specializations TEXT NOT NULL DEFAULT '[]'" },
 ];
 
 /** Idempotent statements for databases created before they existed. */

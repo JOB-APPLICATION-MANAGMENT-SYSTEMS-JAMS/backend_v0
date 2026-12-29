@@ -465,6 +465,7 @@ CREATE TABLE IF NOT EXISTS pro_profiles (
   city             TEXT,
   service_area     TEXT,
   years_experience INTEGER,
+  specializations  TEXT NOT NULL DEFAULT '[]',
   phone            TEXT,
   whatsapp         TEXT,
   website          TEXT,
@@ -489,6 +490,16 @@ CREATE TABLE IF NOT EXISTS pro_posts (
   created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_pro_posts_pro ON pro_posts(pro_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pro_post_images (
+  id           TEXT PRIMARY KEY,
+  post_id      TEXT NOT NULL REFERENCES pro_posts(id) ON DELETE CASCADE,
+  stage        TEXT NOT NULL DEFAULT 'gallery', -- before | after | gallery
+  content_type TEXT NOT NULL,
+  content_b64  TEXT NOT NULL,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_pro_post_images_post ON pro_post_images(post_id, created_at);
 
 CREATE TABLE IF NOT EXISTS pro_credentials (
   id            TEXT PRIMARY KEY,
@@ -546,6 +557,30 @@ CREATE TABLE IF NOT EXISTS saved_pros (
   pro_id     TEXT NOT NULL REFERENCES pro_profiles(id) ON DELETE CASCADE,
   created_at TEXT NOT NULL,
   PRIMARY KEY (user_id, pro_id)
+);
+
+CREATE TABLE IF NOT EXISTS pro_assessments (
+  id           TEXT PRIMARY KEY,
+  pro_id       TEXT NOT NULL REFERENCES pro_profiles(id) ON DELETE CASCADE,
+  questions    TEXT NOT NULL,
+  answers      TEXT,
+  started_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL,
+  submitted_at TEXT,
+  ai_score     INTEGER,
+  ai_feedback  TEXT,
+  ai_model     TEXT,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_pro_assessments_pro ON pro_assessments(pro_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pro_assessment_reviews (
+  id            TEXT PRIMARY KEY,
+  assessment_id TEXT NOT NULL UNIQUE REFERENCES pro_assessments(id) ON DELETE CASCADE,
+  reviewer_id   TEXT NOT NULL REFERENCES users(id),
+  score         INTEGER NOT NULL,
+  note          TEXT NOT NULL,
+  reviewed_at   TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS logcluster_pages (

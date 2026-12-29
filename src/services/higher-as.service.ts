@@ -18,6 +18,7 @@
 import { all, get, run, parseJson } from "../core/db";
 import { AppError, conflict, forbidden, notFound, validation } from "../core/errors";
 import { newId, nowIso } from "../util/id";
+import * as assessment from "./assessment.service";
 
 export const TRADES = [
   { slug: "mechanic", label: "Mechanic" },
@@ -108,6 +109,38 @@ async function proRow(proId: string) {
   const row = await get<any>("SELECT * FROM pro_profiles WHERE id = ?", proId);
   if (!row) throw notFound("Professional");
   return row;
+}
+
+const projectImageUrl = (imageId: string) => `/api/proxy/higher-as/public/images/${imageId}`;
+
+async function postsWithImages(rows: any[]) {
+  if (!rows.length) return [];
+  const images = await all<any>(
+    `SELECT * FROM pro_post_images WHERE post_id IN (${rows.map(() => "?").join(",")}) ORDER BY created_at`,
+    ...rows.map((row) => row.id)
+  );
+  const byPost = new Map<string, any[]>();
+  for (const image of images) {
+    const list = byPost.get(image.post_id) ?? [];
+    list.push({
+      id: image.id,
+      stage: image.stage,
+      content_type: image.content_type,
+      url: projectImageUrl(image.id),
+    });
+    byPost.set(image.post_id, list);
+  }
+  return rows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    body: row.body,
+    kind: row.kind,
+    image_url: row.image_url,
+    tags: parseJson(row.tags, []),
+    auto_summary: row.auto_summary,
+    created_at: row.created_at,
+    images: byPost.get(row.id) ?? [],
+  }));
 }
 
 async function ratingFor(proIds: string[]) {
@@ -337,16 +370,8 @@ export async function getPro(userId: string, proId: string) {
     has_contact: Boolean(p.phone || p.whatsapp),
     rating: rating ?? { avg: null, count: 0, verified: 0, distribution: [] },
     credentials: creds.map((c) => (isOwner || admin ? { ...publicCredential(c), document_name: c.document_name ?? null } : publicCredential(c))),
-    posts: posts.map((x) => ({
-      id: x.id,
-      title: x.title,
-      body: x.body,
-      kind: x.kind,
-      image_url: x.image_url,
-      tags: parseJson(x.tags, []),
-      auto_summary: x.auto_summary,
-      created_at: x.created_at,
-    })),
+    specializations: parseJson(p.specializations, []),
+    posts: await postsWithImages(posts),
     reviews: reviewRows
       .filter((r) => !r.hidden || isOwner || admin)
       .map((r) => ({
@@ -369,7 +394,15 @@ export async function getPro(userId: string, proId: string) {
     reviewable_engagement: openEngagement ? { id: openEngagement.id, title: openEngagement.title } : null,
     my_review: myReview ? { id: myReview.id, rating: myReview.rating, body: myReview.body } : null,
     is_admin: admin,
+    competency: await assessment.publicCompetency(proId),
   };
+}
+
+/** Public profile payload omits account identifiers, saved state, contact data and review permissions. */
+export async function getPublicPro(proId: string) {
+  const profile = await getPro("", proId);
+  const { user_id, saved, is_owner, can_review, reviewable_engagement, my_review, is_admin, ...publicProfile } = profile;
+  return publicProfile;
 }
 
 /** Authenticated contact release. Signed-out users and list payloads never see these. */
@@ -407,6 +440,7 @@ export async function upsertMyPro(
     day_rate_min?: number;
     day_rate_max?: number;
     currency?: string;
+    specializations?: string[];
   }
 ) {
   if (!slugExists(body.trade)) throw validation("Pick a trade from the list", { trade: "unknown trade" });
@@ -431,12 +465,13 @@ export async function upsertMyPro(
     body.day_rate_min ?? null,
     body.day_rate_max ?? null,
     body.currency?.slice(0, 8) || "NGN",
+    JSON.stringify([...new Set((body.specializations ?? []).map((s) => String(s).trim()).filter(Boolean))].slice(0, 16)),
   ];
   if (existing) {
     await run(
       `UPDATE pro_profiles SET display_name = ?, trade = ?, headline = ?, summary = ?, city = ?, service_area = ?,
        years_experience = ?, phone = ?, whatsapp = ?, website = ?, available = ?, day_rate_min = ?, day_rate_max = ?,
-       currency = ?, updated_at = ? WHERE id = ?`,
+       currency = ?, specializations = ?, updated_at = ? WHERE id = ?`,
       ...values,
       now,
       existing.id
@@ -446,8 +481,8 @@ export async function upsertMyPro(
   const id = newId();
   await run(
     `INSERT INTO pro_profiles (id, user_id, display_name, trade, headline, summary, city, service_area, years_experience,
-      phone, whatsapp, website, available, day_rate_min, day_rate_max, currency, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      phone, whatsapp, website, available, day_rate_min, day_rate_max, currency, specializations, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id,
     userId,
     ...values,
@@ -460,18 +495,19 @@ export async function upsertMyPro(
 /** The owner's workspace: private fields included, plus the review queue they can answer. */
 export async function myPro(userId: string) {
   const p = await get<any>("SELECT * FROM pro_profiles WHERE user_id = ?", userId);
-  if (!p) return { profile: null, trades: TRADES, credentials: [], posts: [], reviews: [], engagements: [] };
-  const [creds, posts, reviews, engagements] = await Promise.all([
+  if (!p) return { profile: null, trades: TRADES, credentials: [], posts: [], reviews: [], engagements: [], assessment: null };
+  const [creds, posts, reviews, engagements, currentAttempt] = await Promise.all([
     all<any>("SELECT * FROM pro_credentials WHERE pro_id = ? ORDER BY created_at DESC", p.id),
     all<any>("SELECT * FROM pro_posts WHERE pro_id = ? ORDER BY created_at DESC", p.id),
     all<any>("SELECT * FROM pro_reviews WHERE pro_id = ? ORDER BY created_at DESC", p.id),
     all<any>("SELECT * FROM pro_engagements WHERE pro_id = ? ORDER BY created_at DESC", p.id),
+    assessment.currentAssessment(userId),
   ]);
   return {
     profile: await getPro(userId, p.id),
     trades: TRADES,
     credentials: creds.map((c) => ({ ...publicCredential(c), document_name: c.document_name ?? null })),
-    posts: posts.map((x) => ({ id: x.id, title: x.title, body: x.body, kind: x.kind, image_url: x.image_url, tags: parseJson(x.tags, []), auto_summary: x.auto_summary, created_at: x.created_at })),
+    posts: await postsWithImages(posts),
     reviews: reviews.map((r) => ({
       id: r.id,
       customer_name: r.customer_name,
@@ -494,6 +530,7 @@ export async function myPro(userId: string) {
       created_at: e.created_at,
       awaiting_confirm: !e.confirmed_at,
     })),
+    assessment: currentAttempt.attempt,
   };
 }
 
@@ -501,7 +538,14 @@ export async function myPro(userId: string) {
 
 export async function createPost(
   userId: string,
-  body: { title: string; body?: string; kind?: "work" | "service"; image_url?: string; tags?: string[] }
+  body: {
+    title: string;
+    body?: string;
+    kind?: "work" | "service";
+    image_url?: string;
+    tags?: string[];
+    images?: { stage: "before" | "after" | "gallery"; content_type: string; content_b64: string }[];
+  }
 ) {
   const p = await get<any>("SELECT * FROM pro_profiles WHERE user_id = ?", userId);
   if (!p) throw validation("Create your professional profile before posting work");
@@ -509,7 +553,31 @@ export async function createPost(
   if (title.length < 3) throw validation("Give the post a title");
   const text = String(body.body ?? "").trim().slice(0, 4000);
   const tags = (body.tags ?? []).map((t) => String(t).trim()).filter(Boolean).slice(0, 8);
+  const images = body.images ?? [];
+  if (images.length > 5) throw validation("A project can include up to five photos");
+  if (images.filter((image) => image.stage === "before").length > 1 || images.filter((image) => image.stage === "after").length > 1) {
+    throw validation("A project can include one before photo and one after photo");
+  }
+  const verifiedImages = images.map((image) => {
+    const bytes = Buffer.from(image.content_b64, "base64");
+    const isPng = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const isWebp = bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP";
+    const detectedType = isPng ? "image/png" : isJpeg ? "image/jpeg" : isWebp ? "image/webp" : null;
+    if (!detectedType || detectedType !== image.content_type) throw validation("Use a valid PNG, JPEG, or WebP project image");
+    if (bytes.length > 800 * 1024) throw new AppError("FILE_TOO_LARGE", 413, "Each project image must be under 800 KB");
+    if (!bytes.length) throw validation("An uploaded project image is empty");
+    return { ...image, content_b64: bytes.toString("base64"), content_type: detectedType };
+  });
+  if (verifiedImages.reduce((total, image) => total + Buffer.byteLength(image.content_b64, "base64"), 0) > 3_500 * 1024) {
+    throw new AppError("FILE_TOO_LARGE", 413, "Project images must total under 3.5 MB");
+  }
   const id = newId();
+  const imageIds = verifiedImages.map(() => newId());
+  const coverId =
+    verifiedImages.findIndex((image) => image.stage === "after") >= 0
+      ? imageIds[verifiedImages.findIndex((image) => image.stage === "after")]
+      : imageIds[0];
   await run(
     `INSERT INTO pro_posts (id, pro_id, title, body, kind, image_url, tags, auto_summary, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -518,12 +586,25 @@ export async function createPost(
     title.slice(0, 180),
     text,
     body.kind === "service" ? "service" : "work",
-    body.image_url?.trim() || null,
+    coverId ? projectImageUrl(coverId) : body.image_url?.trim() || null,
     JSON.stringify(tags),
     autoSummary(title, text, tags, p.trade),
     nowIso()
   );
-  return get<any>("SELECT * FROM pro_posts WHERE id = ?", id);
+  for (let index = 0; index < verifiedImages.length; index += 1) {
+    const image = verifiedImages[index];
+    await run(
+      "INSERT INTO pro_post_images (id, post_id, stage, content_type, content_b64, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      imageIds[index],
+      id,
+      image.stage,
+      image.content_type,
+      image.content_b64,
+      nowIso()
+    );
+  }
+  const post = await get<any>("SELECT * FROM pro_posts WHERE id = ?", id);
+  return (await postsWithImages([post]))[0];
 }
 
 export async function deletePost(userId: string, postId: string) {
@@ -535,6 +616,16 @@ export async function deletePost(userId: string, postId: string) {
   if (!row) throw notFound("Post");
   await run("DELETE FROM pro_posts WHERE id = ?", postId);
   return { deleted: true };
+}
+
+export async function publicProjectImage(imageId: string) {
+  const image = await get<any>(
+    `SELECT i.content_type, i.content_b64 FROM pro_post_images i
+     JOIN pro_posts p ON p.id = i.post_id WHERE i.id = ?`,
+    imageId
+  );
+  if (!image) throw notFound("Project image");
+  return { content_type: image.content_type, content: Buffer.from(image.content_b64, "base64") };
 }
 
 /* ──────────────────────────── credentials ────────────────────────────── */

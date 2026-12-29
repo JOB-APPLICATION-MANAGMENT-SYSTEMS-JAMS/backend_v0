@@ -26,6 +26,8 @@ export type ErrorCode =
   | "FILE_TOO_LARGE"
   | "UNREADABLE_PDF"
   | "EMPTY_RESUME"
+  | "AI_NOT_CONFIGURED"
+  | "AI_PROVIDER_FAILED"
   | "CONFIRM_REQUIRED"
   | "INTERNAL";
 

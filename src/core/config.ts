@@ -41,6 +41,14 @@ export const config = {
     key: process.env.STARGATE_API_KEY ?? "",
     base: process.env.STARGATE_BASE ?? "https://stargate.infobelpro.com",
   },
+  assessmentAi: {
+    baseUrl: process.env.ASSESSMENT_AI_BASE_URL?.replace(/\/+$/, "") ?? "",
+    apiKey: process.env.ASSESSMENT_AI_API_KEY ?? "",
+    model: process.env.ASSESSMENT_AI_MODEL ?? "",
+    timeoutMs: Number.isFinite(Number(process.env.ASSESSMENT_AI_TIMEOUT_MS))
+      ? Math.min(60_000, Math.max(1_000, Number(process.env.ASSESSMENT_AI_TIMEOUT_MS)))
+      : 25_000,
+  },
 };
 
 /** True when direct sending is possible (auto-apply sends without a human press). */
