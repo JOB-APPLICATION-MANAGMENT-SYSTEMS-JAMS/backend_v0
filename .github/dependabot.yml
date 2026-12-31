@@ -4,13 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      minor-and-patch:
-        update-types: [minor, patch]
-    ignore: # big jumps are done by hand; security fixes still come through
-      - dependency-name: '*'
-        update-types: ['version-update:semver-major']
+    # security fixes only: any other update also needs `pnpm run build` and a new api/index.js,
+    # which Dependabot cannot do, so its pull requests would always fail
+    open-pull-requests-limit: 0
   - package-ecosystem: github-actions
     directory: /
     schedule:
