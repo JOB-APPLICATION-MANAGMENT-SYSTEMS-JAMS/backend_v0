@@ -41,12 +41,16 @@ const ENSURE_COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "cvs", column: "copyright", ddl: "ALTER TABLE cvs ADD COLUMN copyright TEXT" },
   // Higher As: credential review needs a scoped role, not a second account system
   { table: "users", column: "role", ddl: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'" },
+  { table: "users", column: "reset_token_hash", ddl: "ALTER TABLE users ADD COLUMN reset_token_hash TEXT" },
+  { table: "users", column: "reset_expires_at", ddl: "ALTER TABLE users ADD COLUMN reset_expires_at TEXT" },
+  { table: "users", column: "session_version", ddl: "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0" },
   { table: "pro_profiles", column: "specializations", ddl: "ALTER TABLE pro_profiles ADD COLUMN specializations TEXT NOT NULL DEFAULT '[]'" },
 ];
 
 /** The columns every screen filters by. Kept out of the DDL so that one that cannot be built never stops a boot. */
 const INDEXES = [
   ["ix_users_verification", "users(verification_token)"],
+  ["ix_users_reset", "users(reset_token_hash)"],
   ["ix_profiles_user", "profiles(user_id)"],
   ["ix_skills_profile", "profile_skills(profile_id)"],
   ["ix_experiences_profile", "profile_experiences(profile_id)"],

@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS users (
   provider        TEXT NOT NULL DEFAULT 'email',
   verified        INTEGER NOT NULL DEFAULT 0,
   verification_token TEXT,
+  reset_token_hash TEXT,                     -- sha256 of the emailed password reset token, never the token
+  reset_expires_at TEXT,
+  session_version INTEGER NOT NULL DEFAULT 0, -- sessions carry the number they began with; raising it ends them
   suspended       INTEGER NOT NULL DEFAULT 0,
   role            TEXT NOT NULL DEFAULT 'member',
   goal_default    INTEGER NOT NULL DEFAULT 20,

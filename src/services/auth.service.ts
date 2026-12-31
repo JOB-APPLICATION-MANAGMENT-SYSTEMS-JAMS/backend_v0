@@ -2,9 +2,10 @@ import { get, run, tx } from "../core/db";
 import { canManageCatalogue, hashPassword, isAdmin, signAccessToken, signRefreshToken, verifyPassword } from "../core/security";
 import { conflict, invalidCredentials, notFound, AppError } from "../core/errors";
 import { newId, nowIso } from "../util/id";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import nodemailer from "nodemailer";
 import { config, smtpReady } from "../core/config";
+import { inBackground } from "../core/background";
 
 export interface PublicUser {
   id: string;
@@ -27,9 +28,10 @@ const publicUser = (u: any): PublicUser => ({
   created_at: u.created_at,
 });
 
-export function issueTokens(userId: string) {
+/** `version` comes from the row the password was checked against, so a sign-in that overlaps a reset ends with it. */
+export function issueTokens(userId: string, version: number) {
   const sid = newId();
-  return { access_token: signAccessToken(userId, sid), refresh_token: signRefreshToken(userId, sid), token_type: "bearer" };
+  return { access_token: signAccessToken(userId, sid, version), refresh_token: signRefreshToken(userId, sid, version), token_type: "bearer" };
 }
 
 type Delivery = { sent: boolean; verification_token?: string };
@@ -43,6 +45,26 @@ const canEmailLinks = () => smtpReady() && config.webOrigin !== "*";
  */
 const skipVerification = () => config.hosted && !canEmailLinks();
 
+/** An address on the website. It comes from the settings, never from the request, which a stranger controls. */
+const webLink = (path: string) => `${config.webOrigin.split(",")[0].trim().replace(/\/+$/, "")}${path}`;
+
+/** Send through the deployment's SMTP_* account; false when it could not be sent. */
+async function sendMail(label: string, to: string, subject: string, text: string): Promise<boolean> {
+  try {
+    const transport = nodemailer.createTransport({
+      host: config.smtp.host,
+      port: config.smtp.port,
+      secure: config.smtp.port === 465,
+      auth: { user: config.smtp.user, pass: config.smtp.pass },
+    });
+    await transport.sendMail({ from: config.smtp.from || config.smtp.user, to, subject, text });
+    return true;
+  } catch (e) {
+    console.error(`[auth] ${label} email failed:`, e instanceof Error ? e.message : e);
+    return false;
+  }
+}
+
 /**
  * Deliver a verification token (§4.3).
  *  - on a developer's machine and in tests: print the link and hand the token straight
@@ -55,27 +77,14 @@ async function deliverVerification(email: string, token: string): Promise<Delive
     return { sent: false, verification_token: token };
   }
   if (!canEmailLinks()) return { sent: false };
-  const link = `${config.webOrigin.split(",")[0].trim().replace(/\/+$/, "")}/auth/verify?token=${token}`;
-  try {
-    const transport = nodemailer.createTransport({
-      host: config.smtp.host,
-      port: config.smtp.port,
-      secure: config.smtp.port === 465,
-      auth: { user: config.smtp.user, pass: config.smtp.pass },
-    });
-    await transport.sendMail({
-      from: config.smtp.from || config.smtp.user,
-      to: email,
-      subject: "Confirm your email for JAMS",
-      text:
-        `Confirm ${email} to finish setting up your JAMS account:\n\n${link}\n\n` +
-        `The link stops working as soon as a newer one is requested. If you did not create this account, ignore this email.`,
-    });
-    return { sent: true };
-  } catch (e) {
-    console.error("[auth] verification email failed:", e instanceof Error ? e.message : e);
-    return { sent: false };
-  }
+  const sent = await sendMail(
+    "verification",
+    email,
+    "Confirm your email for JAMS",
+    `Confirm ${email} to finish setting up your JAMS account:\n\n${webLink(`/auth/verify?token=${token}`)}\n\n` +
+      `The link stops working as soon as a newer one is requested. If you did not create this account, ignore this email.`
+  );
+  return { sent };
 }
 
 export async function register(email: string, password: string, timezone?: string, firstName?: string, lastName?: string) {
@@ -109,7 +118,7 @@ export async function register(email: string, password: string, timezone?: strin
     requires_verification: !verified,
     ...(delivery.verification_token ? { verification_token: delivery.verification_token } : {}),
     // hosted, a session waits until the address is confirmed
-    ...(verified || !config.hosted ? issueTokens(id) : {}),
+    ...(verified || !config.hosted ? issueTokens(id, user.session_version) : {}),
   };
 }
 
@@ -133,7 +142,7 @@ export async function login(email: string, password: string) {
     await run("UPDATE users SET verified = 1, verification_token = NULL, updated_at = ? WHERE id = ?", nowIso(), user.id);
     user.verified = 1;
   }
-  return { user: publicUser(user), ...issueTokens(user.id) };
+  return { user: publicUser(user), ...issueTokens(user.id, user.session_version) };
 }
 
 export async function verifyEmail(token: string) {
@@ -150,6 +159,70 @@ export async function resendVerification(email: string) {
   await run("UPDATE users SET verification_token = ?, updated_at = ? WHERE id = ?", token, nowIso(), user.id);
   const delivery = await deliverVerification(email, token);
   return { sent: true, ...(delivery.verification_token ? { verification_token: delivery.verification_token } : {}) };
+}
+
+const RESET_MINUTES = 30;
+/** The token is random and long, so a plain hash is enough: a copy of the database opens no account. */
+const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
+
+/** Store a new reset token for the account, if there is one. An older link stops working. */
+async function startReset(email: string): Promise<{ to: string; token: string } | null> {
+  const token = randomBytes(32).toString("hex");
+  const expires = new Date(Date.now() + RESET_MINUTES * 60_000).toISOString();
+  const found = await run("UPDATE users SET reset_token_hash = ?, reset_expires_at = ?, updated_at = ? WHERE email = ?", hashToken(token), expires, nowIso(), email);
+  return found ? { to: email, token } : null;
+}
+
+/**
+ * Ask for a link to choose a new password. Hosted, everything that depends on the
+ * account existing happens after the answer, so neither the words nor the time taken
+ * say whether it does. On a developer's machine the token comes straight back.
+ */
+export async function requestPasswordReset(address: string): Promise<{ sent: boolean; reset_token?: string }> {
+  const email = address.toLowerCase();
+  if (!config.hosted) {
+    const reset = await startReset(email);
+    if (reset) console.log(`[auth] password reset link for ${email}: /auth/reset?token=${reset.token}`);
+    return { sent: false, ...(reset ? { reset_token: reset.token } : {}) };
+  }
+  if (!canEmailLinks()) {
+    throw new AppError("SMTP_NOT_CONFIGURED", 503, "Resetting a password by email is not available yet", "This server is not set up to send email");
+  }
+  inBackground(
+    "password reset",
+    startReset(email).then(
+      (reset) =>
+        reset &&
+        sendMail(
+          "password reset",
+          reset.to,
+          "Choose a new JAMS password",
+          `Somebody asked to change the password of the JAMS account for ${reset.to}. Choose a new one here:\n\n${webLink(`/auth/reset?token=${reset.token}`)}\n\n` +
+            `The link works once, for ${RESET_MINUTES} minutes. If this was not you, ignore this email and your password stays as it is.`
+        )
+    )
+  );
+  return { sent: true };
+}
+
+const linkExpired = () => new AppError("LINK_EXPIRED", 400, "This link has expired or was already used");
+
+/** Set the new password and end every session the account has, whoever holds it. */
+export async function resetPassword(token: string, password: string) {
+  const hash = hashToken(token);
+  const usable = "reset_token_hash = ? AND reset_expires_at > ?";
+  // asked first so that a made-up token never costs a password hash
+  if (!(await get(`SELECT id FROM users WHERE ${usable}`, hash, nowIso()))) throw linkExpired();
+  const passwordHash = await hashPassword(password);
+  // one statement both checks the token and uses it up, so of two attempts at once only one counts;
+  // the link arrived by email, which also confirms the address
+  const changed = await run(
+    `UPDATE users SET password_hash = ?, session_version = session_version + 1, reset_token_hash = NULL, reset_expires_at = NULL,
+            verified = 1, verification_token = NULL, updated_at = ? WHERE ${usable}`,
+    passwordHash, nowIso(), hash, nowIso()
+  );
+  if (!changed) throw linkExpired();
+  return { changed: true };
 }
 
 export async function me(userId: string) {

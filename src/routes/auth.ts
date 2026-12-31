@@ -2,7 +2,7 @@ import { Router, type Request } from "express";
 import { z } from "zod";
 import { ok } from "../core/envelope";
 import { createHash } from "node:crypto";
-import { requireAuth, signAccessToken, signRefreshToken, verifyToken, type AuthedRequest } from "../core/security";
+import { isCurrentSession, requireAuth, signAccessToken, signRefreshToken, verifyToken, type AuthedRequest } from "../core/security";
 import * as auth from "../services/auth.service";
 import { AppError, notFound, unauthenticated } from "../core/errors";
 import { rateLimit } from "../core/middleware";
@@ -17,9 +17,10 @@ const perAccount = rateLimit("auth-account", 20, QUARTER, byEmail);
 const perAddress = rateLimit("auth-address", 300, QUARTER);
 const perSession = rateLimit("auth-refresh", 30, QUARTER, (req) => createHash("sha256").update(String(req.body?.refresh_token ?? "")).digest("base64url"));
 
+const newPassword = z.string().min(8, "password must be at least 8 characters").max(200, "password is too long");
 const registerSchema = z.object({
   email: z.string().email("value is not a valid email"),
-  password: z.string().min(8, "password must be at least 8 characters").max(200, "password is too long"),
+  password: newPassword,
   first_name: z.string().trim().min(1, "first name is required").max(80).optional(),
   last_name: z.string().trim().min(1, "last name is required").max(80).optional(),
   timezone: z.string().optional(),
@@ -54,10 +55,10 @@ authRouter.post("/refresh", perSession, async (req, res, next) => {
     const body = z.object({ refresh_token: z.string() }).parse(req.body);
     const payload = verifyToken(body.refresh_token);
     if (payload.typ !== "refresh") throw unauthenticated("Refresh token required");
-    const user = await get("SELECT suspended FROM users WHERE id = ?", payload.sub);
-    if (!user) throw unauthenticated();
+    const user = await get("SELECT suspended, session_version FROM users WHERE id = ?", payload.sub);
+    if (!user || !isCurrentSession(payload, user)) throw unauthenticated();
     if (user.suspended) throw new AppError("SUSPENDED", 403, "Account suspended");
-    ok(res, "Token refreshed", { access_token: signAccessToken(payload.sub, payload.sid), refresh_token: signRefreshToken(payload.sub, payload.sid), token_type: "bearer" });
+    ok(res, "Token refreshed", { access_token: signAccessToken(payload.sub, payload.sid, user.session_version), refresh_token: signRefreshToken(payload.sub, payload.sid, user.session_version), token_type: "bearer" });
   } catch (e) {
     next(e);
   }
@@ -76,6 +77,25 @@ authRouter.post("/resend-verification", perAddress, perAccount, async (req, res,
   try {
     const body = z.object({ email: z.string().email() }).parse(req.body);
     ok(res, "If that account exists, a new link was sent", await auth.resendVerification(body.email));
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Says the same thing whether or not the address has an account. */
+authRouter.post("/forgot-password", perAddress, perAccount, async (req, res, next) => {
+  try {
+    const body = z.object({ email: z.string().email("value is not a valid email") }).parse(req.body);
+    ok(res, "If that account exists, a link to choose a new password is on its way", await auth.requestPasswordReset(body.email));
+  } catch (e) {
+    next(e);
+  }
+});
+
+authRouter.post("/reset-password", perAddress, async (req, res, next) => {
+  try {
+    const body = z.object({ token: z.string().min(1).max(200), password: newPassword }).parse(req.body);
+    ok(res, "Password changed, sign in with the new one", await auth.resetPassword(body.token, body.password));
   } catch (e) {
     next(e);
   }

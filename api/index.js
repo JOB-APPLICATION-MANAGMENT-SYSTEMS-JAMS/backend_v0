@@ -56066,6 +56066,9 @@ CREATE TABLE IF NOT EXISTS users (
   provider        TEXT NOT NULL DEFAULT 'email',
   verified        INTEGER NOT NULL DEFAULT 0,
   verification_token TEXT,
+  reset_token_hash TEXT,                     -- sha256 of the emailed password reset token, never the token
+  reset_expires_at TEXT,
+  session_version INTEGER NOT NULL DEFAULT 0, -- sessions carry the number they began with; raising it ends them
   suspended       INTEGER NOT NULL DEFAULT 0,
   role            TEXT NOT NULL DEFAULT 'member',
   goal_default    INTEGER NOT NULL DEFAULT 20,
@@ -56877,10 +56880,14 @@ var init_db = __esm({
       { table: "cvs", column: "copyright", ddl: "ALTER TABLE cvs ADD COLUMN copyright TEXT" },
       // Higher As: credential review needs a scoped role, not a second account system
       { table: "users", column: "role", ddl: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'" },
+      { table: "users", column: "reset_token_hash", ddl: "ALTER TABLE users ADD COLUMN reset_token_hash TEXT" },
+      { table: "users", column: "reset_expires_at", ddl: "ALTER TABLE users ADD COLUMN reset_expires_at TEXT" },
+      { table: "users", column: "session_version", ddl: "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0" },
       { table: "pro_profiles", column: "specializations", ddl: "ALTER TABLE pro_profiles ADD COLUMN specializations TEXT NOT NULL DEFAULT '[]'" }
     ];
     INDEXES = [
       ["ix_users_verification", "users(verification_token)"],
+      ["ix_users_reset", "users(reset_token_hash)"],
       ["ix_profiles_user", "profiles(user_id)"],
       ["ix_skills_profile", "profile_skills(profile_id)"],
       ["ix_experiences_profile", "profile_experiences(profile_id)"],
@@ -56983,11 +56990,11 @@ var init_errors3 = __esm({
 });
 
 // src/core/security.ts
-function signAccessToken(userId, sid) {
-  return import_jsonwebtoken.default.sign({ sub: userId, sid, typ: "access" }, config2.jwtSecret, { expiresIn: config2.jwtAccessTtlSec });
+function signAccessToken(userId, sid, ver) {
+  return import_jsonwebtoken.default.sign({ sub: userId, sid, ver, typ: "access" }, config2.jwtSecret, { expiresIn: config2.jwtAccessTtlSec });
 }
-function signRefreshToken(userId, sid) {
-  return import_jsonwebtoken.default.sign({ sub: userId, sid, typ: "refresh" }, config2.jwtSecret, { expiresIn: config2.jwtRefreshTtlSec });
+function signRefreshToken(userId, sid, ver) {
+  return import_jsonwebtoken.default.sign({ sub: userId, sid, ver, typ: "refresh" }, config2.jwtSecret, { expiresIn: config2.jwtRefreshTtlSec });
 }
 function verifyToken(token) {
   try {
@@ -57004,8 +57011,8 @@ async function requireAuth(req, _res, next) {
     if (!token) throw unauthenticated();
     const payload = verifyToken(token);
     if (payload.typ !== "access") throw unauthenticated("Access token required");
-    const user = await get("SELECT id, email, role, suspended FROM users WHERE id = ?", payload.sub);
-    if (!user) throw unauthenticated();
+    const user = await get("SELECT id, email, role, suspended, session_version FROM users WHERE id = ?", payload.sub);
+    if (!user || !isCurrentSession(payload, user)) throw unauthenticated();
     if (user.suspended) throw new AppError("SUSPENDED", 403, "Account suspended", null, { fields: { is_suspended: true, email: user.email } });
     req.userId = payload.sub;
     req.user = { id: user.id, email: user.email, role: user.role };
@@ -57023,7 +57030,7 @@ function isAdmin(user) {
 function requireCatalogueManager(req, _res, next) {
   next(canManageCatalogue(req.user) ? void 0 : forbidden("FORBIDDEN", "Only an administrator can change the shared company list"));
 }
-var import_jsonwebtoken, hashPassword, verifyPassword, canManageCatalogue;
+var import_jsonwebtoken, hashPassword, verifyPassword, isCurrentSession, canManageCatalogue;
 var init_security = __esm({
   "src/core/security.ts"() {
     "use strict";
@@ -57034,6 +57041,7 @@ var init_security = __esm({
     init_errors3();
     hashPassword = (pw) => bcryptjs_default.hash(pw, 12);
     verifyPassword = (pw, hash3) => bcryptjs_default.compare(pw, hash3);
+    isCurrentSession = (token, user) => (token.ver ?? 0) === (user.session_version ?? 0);
     canManageCatalogue = (user) => !config2.hosted || isAdmin(user);
   }
 });
@@ -70970,19 +70978,25 @@ var init_nodemailer = __esm({
   }
 });
 
-// src/services/auth.service.ts
-import { randomBytes as randomBytes3 } from "node:crypto";
-function issueTokens(userId) {
-  const sid = newId();
-  return { access_token: signAccessToken(userId, sid), refresh_token: signRefreshToken(userId, sid), token_type: "bearer" };
+// src/core/background.ts
+function inBackground(label2, work) {
+  const settled = work.catch((e2) => console.error(`[${label2}]`, e2 instanceof Error ? e2.message : e2));
+  const context = globalThis[/* @__PURE__ */ Symbol.for("@vercel/request-context")]?.get?.();
+  context?.waitUntil?.(settled);
 }
-async function deliverVerification(email3, token) {
-  if (!config2.hosted) {
-    console.log(`[auth] verification link for ${email3}: /auth/verify-email?token=${token}`);
-    return { sent: false, verification_token: token };
+var init_background = __esm({
+  "src/core/background.ts"() {
+    "use strict";
   }
-  if (!canEmailLinks()) return { sent: false };
-  const link = `${config2.webOrigin.split(",")[0].trim().replace(/\/+$/, "")}/auth/verify?token=${token}`;
+});
+
+// src/services/auth.service.ts
+import { createHash as createHash2, randomBytes as randomBytes3 } from "node:crypto";
+function issueTokens(userId, version3) {
+  const sid = newId();
+  return { access_token: signAccessToken(userId, sid, version3), refresh_token: signRefreshToken(userId, sid, version3), token_type: "bearer" };
+}
+async function sendMail(label2, to2, subject, text2) {
   try {
     const transport = nodemailer_default.createTransport({
       host: config2.smtp.host,
@@ -70990,21 +71004,30 @@ async function deliverVerification(email3, token) {
       secure: config2.smtp.port === 465,
       auth: { user: config2.smtp.user, pass: config2.smtp.pass }
     });
-    await transport.sendMail({
-      from: config2.smtp.from || config2.smtp.user,
-      to: email3,
-      subject: "Confirm your email for JAMS",
-      text: `Confirm ${email3} to finish setting up your JAMS account:
+    await transport.sendMail({ from: config2.smtp.from || config2.smtp.user, to: to2, subject, text: text2 });
+    return true;
+  } catch (e2) {
+    console.error(`[auth] ${label2} email failed:`, e2 instanceof Error ? e2.message : e2);
+    return false;
+  }
+}
+async function deliverVerification(email3, token) {
+  if (!config2.hosted) {
+    console.log(`[auth] verification link for ${email3}: /auth/verify-email?token=${token}`);
+    return { sent: false, verification_token: token };
+  }
+  if (!canEmailLinks()) return { sent: false };
+  const sent = await sendMail(
+    "verification",
+    email3,
+    "Confirm your email for JAMS",
+    `Confirm ${email3} to finish setting up your JAMS account:
 
-${link}
+${webLink(`/auth/verify?token=${token}`)}
 
 The link stops working as soon as a newer one is requested. If you did not create this account, ignore this email.`
-    });
-    return { sent: true };
-  } catch (e2) {
-    console.error("[auth] verification email failed:", e2 instanceof Error ? e2.message : e2);
-    return { sent: false };
-  }
+  );
+  return { sent };
 }
 async function register(email3, password, timezone, firstName, lastName) {
   const existing = await get("SELECT id FROM users WHERE email = ?", email3.toLowerCase());
@@ -71042,7 +71065,7 @@ async function register(email3, password, timezone, firstName, lastName) {
     requires_verification: !verified,
     ...delivery.verification_token ? { verification_token: delivery.verification_token } : {},
     // hosted, a session waits until the address is confirmed
-    ...verified || !config2.hosted ? issueTokens(id) : {}
+    ...verified || !config2.hosted ? issueTokens(id, user.session_version) : {}
   };
 }
 async function login(email3, password) {
@@ -71061,7 +71084,7 @@ async function login(email3, password) {
     await run("UPDATE users SET verified = 1, verification_token = NULL, updated_at = ? WHERE id = ?", nowIso(), user.id);
     user.verified = 1;
   }
-  return { user: publicUser(user), ...issueTokens(user.id) };
+  return { user: publicUser(user), ...issueTokens(user.id, user.session_version) };
 }
 async function verifyEmail(token) {
   const user = await get("SELECT * FROM users WHERE verification_token = ?", token);
@@ -71077,6 +71100,55 @@ async function resendVerification(email3) {
   const delivery = await deliverVerification(email3, token);
   return { sent: true, ...delivery.verification_token ? { verification_token: delivery.verification_token } : {} };
 }
+async function startReset(email3) {
+  const token = randomBytes3(32).toString("hex");
+  const expires = new Date(Date.now() + RESET_MINUTES * 6e4).toISOString();
+  const found = await run("UPDATE users SET reset_token_hash = ?, reset_expires_at = ?, updated_at = ? WHERE email = ?", hashToken(token), expires, nowIso(), email3);
+  return found ? { to: email3, token } : null;
+}
+async function requestPasswordReset(address) {
+  const email3 = address.toLowerCase();
+  if (!config2.hosted) {
+    const reset = await startReset(email3);
+    if (reset) console.log(`[auth] password reset link for ${email3}: /auth/reset?token=${reset.token}`);
+    return { sent: false, ...reset ? { reset_token: reset.token } : {} };
+  }
+  if (!canEmailLinks()) {
+    throw new AppError("SMTP_NOT_CONFIGURED", 503, "Resetting a password by email is not available yet", "This server is not set up to send email");
+  }
+  inBackground(
+    "password reset",
+    startReset(email3).then(
+      (reset) => reset && sendMail(
+        "password reset",
+        reset.to,
+        "Choose a new JAMS password",
+        `Somebody asked to change the password of the JAMS account for ${reset.to}. Choose a new one here:
+
+${webLink(`/auth/reset?token=${reset.token}`)}
+
+The link works once, for ${RESET_MINUTES} minutes. If this was not you, ignore this email and your password stays as it is.`
+      )
+    )
+  );
+  return { sent: true };
+}
+async function resetPassword(token, password) {
+  const hash3 = hashToken(token);
+  const usable = "reset_token_hash = ? AND reset_expires_at > ?";
+  if (!await get(`SELECT id FROM users WHERE ${usable}`, hash3, nowIso())) throw linkExpired();
+  const passwordHash = await hashPassword(password);
+  const changed = await run(
+    `UPDATE users SET password_hash = ?, session_version = session_version + 1, reset_token_hash = NULL, reset_expires_at = NULL,
+            verified = 1, verification_token = NULL, updated_at = ? WHERE ${usable}`,
+    passwordHash,
+    nowIso(),
+    hash3,
+    nowIso()
+  );
+  if (!changed) throw linkExpired();
+  return { changed: true };
+}
 async function me(userId) {
   const user = await get("SELECT * FROM users WHERE id = ?", userId);
   if (!user) throw notFound("User");
@@ -71091,7 +71163,7 @@ async function me(userId) {
   );
   return { user: publicUser(user), profile_exists: !!profile, settings: { goal: user.goal_default, timezone: user.timezone, mode: config2.mode, manage_catalogue: canManageCatalogue(user) }, counts };
 }
-var publicUser, canEmailLinks, skipVerification, NOBODY;
+var publicUser, canEmailLinks, skipVerification, webLink, NOBODY, RESET_MINUTES, hashToken, linkExpired;
 var init_auth_service = __esm({
   "src/services/auth.service.ts"() {
     "use strict";
@@ -71101,6 +71173,7 @@ var init_auth_service = __esm({
     init_id2();
     init_nodemailer();
     init_config();
+    init_background();
     publicUser = (u2) => ({
       id: u2.id,
       email: u2.email,
@@ -71112,7 +71185,11 @@ var init_auth_service = __esm({
     });
     canEmailLinks = () => smtpReady() && config2.webOrigin !== "*";
     skipVerification = () => config2.hosted && !canEmailLinks();
+    webLink = (path5) => `${config2.webOrigin.split(",")[0].trim().replace(/\/+$/, "")}${path5}`;
     NOBODY = "$2b$12$Zv8qpYgr4QnGkoi5La0cqex4iAd3WXgR2VTVpUcLDU13.vRe.OeXi";
+    RESET_MINUTES = 30;
+    hashToken = (token) => createHash2("sha256").update(token).digest("hex");
+    linkExpired = () => new AppError("LINK_EXPIRED", 400, "This link has expired or was already used");
   }
 });
 
@@ -71168,8 +71245,8 @@ var init_middleware = __esm({
 });
 
 // src/routes/auth.ts
-import { createHash as createHash2 } from "node:crypto";
-var import_express, authRouter, QUARTER, byEmail, perAccount, perAddress, perSession, registerSchema;
+import { createHash as createHash3 } from "node:crypto";
+var import_express, authRouter, QUARTER, byEmail, perAccount, perAddress, perSession, newPassword, registerSchema;
 var init_auth = __esm({
   "src/routes/auth.ts"() {
     "use strict";
@@ -71187,10 +71264,11 @@ var init_auth = __esm({
     byEmail = (req) => String(req.body?.email ?? "").trim().toLowerCase().slice(0, 200);
     perAccount = rateLimit("auth-account", 20, QUARTER, byEmail);
     perAddress = rateLimit("auth-address", 300, QUARTER);
-    perSession = rateLimit("auth-refresh", 30, QUARTER, (req) => createHash2("sha256").update(String(req.body?.refresh_token ?? "")).digest("base64url"));
+    perSession = rateLimit("auth-refresh", 30, QUARTER, (req) => createHash3("sha256").update(String(req.body?.refresh_token ?? "")).digest("base64url"));
+    newPassword = external_exports.string().min(8, "password must be at least 8 characters").max(200, "password is too long");
     registerSchema = external_exports.object({
       email: external_exports.string().email("value is not a valid email"),
-      password: external_exports.string().min(8, "password must be at least 8 characters").max(200, "password is too long"),
+      password: newPassword,
       first_name: external_exports.string().trim().min(1, "first name is required").max(80).optional(),
       last_name: external_exports.string().trim().min(1, "last name is required").max(80).optional(),
       timezone: external_exports.string().optional()
@@ -71222,10 +71300,10 @@ var init_auth = __esm({
         const body = external_exports.object({ refresh_token: external_exports.string() }).parse(req.body);
         const payload = verifyToken(body.refresh_token);
         if (payload.typ !== "refresh") throw unauthenticated("Refresh token required");
-        const user = await get("SELECT suspended FROM users WHERE id = ?", payload.sub);
-        if (!user) throw unauthenticated();
+        const user = await get("SELECT suspended, session_version FROM users WHERE id = ?", payload.sub);
+        if (!user || !isCurrentSession(payload, user)) throw unauthenticated();
         if (user.suspended) throw new AppError("SUSPENDED", 403, "Account suspended");
-        ok(res, "Token refreshed", { access_token: signAccessToken(payload.sub, payload.sid), refresh_token: signRefreshToken(payload.sub, payload.sid), token_type: "bearer" });
+        ok(res, "Token refreshed", { access_token: signAccessToken(payload.sub, payload.sid, user.session_version), refresh_token: signRefreshToken(payload.sub, payload.sid, user.session_version), token_type: "bearer" });
       } catch (e2) {
         next(e2);
       }
@@ -71242,6 +71320,22 @@ var init_auth = __esm({
       try {
         const body = external_exports.object({ email: external_exports.string().email() }).parse(req.body);
         ok(res, "If that account exists, a new link was sent", await resendVerification(body.email));
+      } catch (e2) {
+        next(e2);
+      }
+    });
+    authRouter.post("/forgot-password", perAddress, perAccount, async (req, res, next) => {
+      try {
+        const body = external_exports.object({ email: external_exports.string().email("value is not a valid email") }).parse(req.body);
+        ok(res, "If that account exists, a link to choose a new password is on its way", await requestPasswordReset(body.email));
+      } catch (e2) {
+        next(e2);
+      }
+    });
+    authRouter.post("/reset-password", perAddress, async (req, res, next) => {
+      try {
+        const body = external_exports.object({ token: external_exports.string().min(1).max(200), password: newPassword }).parse(req.body);
+        ok(res, "Password changed, sign in with the new one", await resetPassword(body.token, body.password));
       } catch (e2) {
         next(e2);
       }
@@ -117962,18 +118056,6 @@ var init_ingest = __esm({
   }
 });
 
-// src/core/background.ts
-function inBackground(label2, work) {
-  const settled = work.catch((e2) => console.error(`[${label2}]`, e2 instanceof Error ? e2.message : e2));
-  const context = globalThis[/* @__PURE__ */ Symbol.for("@vercel/request-context")]?.get?.();
-  context?.waitUntil?.(settled);
-}
-var init_background = __esm({
-  "src/core/background.ts"() {
-    "use strict";
-  }
-});
-
 // src/routes/jobs.ts
 var import_express4, jobRouter, searchLimiter, refreshLimiter, toArray, searchRouter;
 var init_jobs = __esm({
@@ -118099,7 +118181,7 @@ var init_jobs = __esm({
 });
 
 // src/core/secret-box.ts
-import { createCipheriv, createDecipheriv, createHash as createHash3, randomBytes as randomBytes4 } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash as createHash4, randomBytes as randomBytes4 } from "node:crypto";
 function seal(plain2) {
   const iv = randomBytes4(12);
   const cipher = createCipheriv("aes-256-gcm", key(), iv);
@@ -118124,7 +118206,7 @@ var init_secret_box = __esm({
     "use strict";
     init_config();
     PREFIX = "enc:v1:";
-    key = () => createHash3("sha256").update(`jams-credentials:${config2.dataKey}`).digest();
+    key = () => createHash4("sha256").update(`jams-credentials:${config2.dataKey}`).digest();
   }
 });
 

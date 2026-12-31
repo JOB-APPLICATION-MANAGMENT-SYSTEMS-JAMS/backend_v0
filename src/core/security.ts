@@ -12,13 +12,15 @@ export interface AccessToken {
   sub: string;
   sid: string;
   typ: "access" | "refresh";
+  /** the account's session_version when the session began; missing on sessions older than the column */
+  ver?: number;
 }
 
-export function signAccessToken(userId: string, sid: string) {
-  return jwt.sign({ sub: userId, sid, typ: "access" }, config.jwtSecret, { expiresIn: config.jwtAccessTtlSec });
+export function signAccessToken(userId: string, sid: string, ver: number) {
+  return jwt.sign({ sub: userId, sid, ver, typ: "access" }, config.jwtSecret, { expiresIn: config.jwtAccessTtlSec });
 }
-export function signRefreshToken(userId: string, sid: string) {
-  return jwt.sign({ sub: userId, sid, typ: "refresh" }, config.jwtSecret, { expiresIn: config.jwtRefreshTtlSec });
+export function signRefreshToken(userId: string, sid: string, ver: number) {
+  return jwt.sign({ sub: userId, sid, ver, typ: "refresh" }, config.jwtSecret, { expiresIn: config.jwtRefreshTtlSec });
 }
 export function verifyToken(token: string): AccessToken {
   try {
@@ -28,6 +30,9 @@ export function verifyToken(token: string): AccessToken {
     throw unauthenticated();
   }
 }
+
+/** False once the password was changed after this session began. */
+export const isCurrentSession = (token: AccessToken, user: { session_version?: number }): boolean => (token.ver ?? 0) === (user.session_version ?? 0);
 
 export interface AuthedRequest extends Request {
   userId?: string;
@@ -42,8 +47,8 @@ export async function requireAuth(req: AuthedRequest, _res: Response, next: Next
     if (!token) throw unauthenticated();
     const payload = verifyToken(token);
     if (payload.typ !== "access") throw unauthenticated("Access token required");
-    const user = await get("SELECT id, email, role, suspended FROM users WHERE id = ?", payload.sub);
-    if (!user) throw unauthenticated();
+    const user = await get("SELECT id, email, role, suspended, session_version FROM users WHERE id = ?", payload.sub);
+    if (!user || !isCurrentSession(payload, user)) throw unauthenticated();
     if (user.suspended) throw new AppError("SUSPENDED", 403, "Account suspended", null, { fields: { is_suspended: true, email: user.email } });
     req.userId = payload.sub;
     req.user = { id: user.id, email: user.email, role: user.role };

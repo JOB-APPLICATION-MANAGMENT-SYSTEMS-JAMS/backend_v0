@@ -15,7 +15,7 @@ test("a database from an earlier release is brought up to date once, then left a
   const db = new PGlite();
   // as it stood before these columns and this table existed
   await db.exec(SCHEMA_PG);
-  await db.exec("DROP TABLE app_meta; ALTER TABLE users DROP COLUMN role; ALTER TABLE cvs DROP COLUMN design");
+  await db.exec("DROP TABLE app_meta; ALTER TABLE users DROP COLUMN role; ALTER TABLE users DROP COLUMN session_version; ALTER TABLE users DROP COLUMN reset_token_hash; ALTER TABLE cvs DROP COLUMN design");
   const seen: string[] = [];
   const query = async (sql: string, params?: unknown[]) => {
     seen.push(sql);
@@ -24,10 +24,10 @@ test("a database from an earlier release is brought up to date once, then left a
   const pool = { query, connect: async () => ({ query, release() {} }) } as any;
 
   await migrate(pool);
-  const columns = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM information_schema.columns WHERE (table_name, column_name) IN (('users','role'), ('cvs','design'))");
-  assert.equal(columns.rows[0].n, 2);
-  const indexes = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_indexes WHERE indexname IN ('ix_cvs_user', 'ix_profiles_user', 'ix_messages_thread', 'ix_postings_email')");
-  assert.equal(indexes.rows[0].n, 4);
+  const columns = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM information_schema.columns WHERE (table_name, column_name) IN (('users','role'), ('users','session_version'), ('users','reset_token_hash'), ('cvs','design'))");
+  assert.equal(columns.rows[0].n, 4);
+  const indexes = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_indexes WHERE indexname IN ('ix_cvs_user', 'ix_profiles_user', 'ix_messages_thread', 'ix_postings_email', 'ix_users_reset')");
+  assert.equal(indexes.rows[0].n, 5);
 
   seen.length = 0;
   await migrate(pool);
