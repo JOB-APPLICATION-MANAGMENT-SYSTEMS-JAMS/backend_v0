@@ -3,8 +3,9 @@ import { z } from "zod";
 import { ok } from "../core/envelope";
 import { requireAuth, type AuthedRequest } from "../core/security";
 import * as out from "../services/outreach.service";
-import { get, run, nowIsoSafe } from "./_helpers";
+import { get, run } from "../core/db";
 import { newId, nowIso } from "../util/id";
+import { seal } from "../core/secret-box";
 import type { Classification } from "../services/classify.service";
 
 export const outreachRouter = Router();
@@ -96,17 +97,25 @@ mailboxRouter.get("/", async (req: AuthedRequest, res, next) => {
   } catch (e) {
     next(e);
   }
-});mailboxRouter.post("/", async (req: AuthedRequest, res, next) => {
+});
+
+const SECRETS = ["app_password", "smtp_pass"];
+const sealSecrets = (config: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(config).map(([k, v]) => [k, SECRETS.includes(k) && typeof v === "string" && v ? seal(v) : v]));
+
+mailboxRouter.post("/", async (req: AuthedRequest, res, next) => {
   try {
-    const body = z.object({ kind: z.enum(["imap", "gmail"]).default("imap"), address: z.string().email(), config: z.record(z.any()).default({}), open_tracking: z.boolean().default(false) }).parse(req.body);
+    const body = z.object({ kind: z.enum(["imap", "gmail"]).default("imap"), address: z.string().email(), config: z.record(z.string(), z.any()).default({}), open_tracking: z.boolean().default(false) }).parse(req.body);
+    const config = sealSecrets(body.config);
+    const shown = { kind: body.kind, address: body.address, open_tracking: body.open_tracking, last_synced_at: null }; // never the password back
 
     const existing = (await get(`SELECT id, config FROM mailboxes WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`, req.userId!)) as any;
     if (existing) {
       // merge config so "connect" can add the app password to an already-connected mailbox
       const prev = JSON.parse(existing.config || "{}");
-      const merged = { ...prev, ...body.config };
+      const merged = { ...prev, ...config };
       await run(`UPDATE mailboxes SET kind = ?, address = ?, config = ?, open_tracking = ?, last_synced_at = last_synced_at WHERE id = ?`, body.kind, body.address, JSON.stringify(merged), body.open_tracking ? 1 : 0, existing.id);
-      ok(res, "Mailbox updated: app password stored, sends go out automatically", { id: existing.id, ...body, last_synced_at: null });
+      ok(res, "Mailbox updated: app password stored, sends go out automatically", { id: existing.id, ...shown });
       return;
     }
     const id = newId();
@@ -116,11 +125,11 @@ mailboxRouter.get("/", async (req: AuthedRequest, res, next) => {
       req.userId!,
       body.kind,
       body.address,
-      JSON.stringify(body.config),
+      JSON.stringify(config),
       body.open_tracking ? 1 : 0,
       nowIso()
     );
-    ok(res, "Mailbox connected (local mode: no live sync worker yet)", { id, ...body, last_synced_at: null }, 201);
+    ok(res, "Mailbox connected (local mode: no live sync worker yet)", { id, ...shown }, 201);
   } catch (e) {
     next(e);
   }
@@ -152,7 +161,7 @@ inboxRouter.post("/messages", async (req: AuthedRequest, res, next) => {
         from: z.string(),
         to: z.string().optional(),
         body: z.string().optional(),
-        headers: z.record(z.string()).optional(),
+        headers: z.record(z.string(), z.string()).optional(),
         thread_subject: z.string().optional(),
       })
       .parse(req.body);
@@ -208,7 +217,7 @@ trackingRouter.get("/click/:token", async (req, res) => {
     await run("UPDATE outreach_messages SET clicks = clicks + 1 WHERE tracking_token = ?", t);
     const msg = (await get("SELECT app_id FROM outreach_messages WHERE tracking_token = ?", t)) as any;
     const dest = msg?.app_id ? ((await get("SELECT url FROM applications WHERE id = ?", msg.app_id)) as any)?.url : null;
-    res.redirect(302, dest ?? "/");
+    res.redirect(302, /^https?:\/\//i.test(dest ?? "") ? dest : "/");
   } catch {
     res.redirect(302, "/");
   }

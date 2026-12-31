@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { ZodError } from "zod";
+import { config } from "./config";
 import { fail } from "./envelope";
 
 export type ErrorCode =
@@ -68,6 +69,12 @@ export function errorHandler(err: any, _req: Request, res: Response, _next: Next
     }));
     return res.status(422).json({ detail });
   }
+  // the body parser's own refusals (malformed JSON, too large) are the caller's to fix
+  if (err?.expose && err.status >= 400 && err.status < 500) {
+    const large = err.status === 413;
+    return fail(res, err.status, large ? "That file is too large" : "The request could not be read", { code: large ? "FILE_TOO_LARGE" : "VALIDATION_ERROR" });
+  }
   console.error("[jams] unhandled error:", err);
-  return fail(res, 500, "Internal server error", { code: "INTERNAL", detail: String(err?.message ?? err) });
+  // the message can name tables, hosts and files, so only a developer's own machine sees it
+  return fail(res, 500, "Internal server error", { code: "INTERNAL", detail: config.hosted ? null : String(err?.message ?? err) });
 }

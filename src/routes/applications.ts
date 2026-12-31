@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
-import { ok, fail } from "../core/envelope";
+import { ok } from "../core/envelope";
 import { requireAuth, type AuthedRequest } from "../core/security";
 import * as apps from "../services/application.service";
 import * as outreach from "../services/outreach.service";

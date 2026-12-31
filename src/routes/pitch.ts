@@ -4,7 +4,7 @@ import { ok } from "../core/envelope";
 import { all, get, run } from "../core/db";
 import { nowIso } from "../util/id";
 import { validation } from "../core/errors";
-import { requireAuth, type AuthedRequest } from "../core/security";
+import { requireAuth, requireCatalogueManager, type AuthedRequest } from "../core/security";
 import * as pitch from "../services/pitch.service";
 import { mergeForUser } from "../services/outreach.service";
 import { composePitch } from "../services/pitch-rewrite";
@@ -135,7 +135,7 @@ pitchRouter.post("/rewrite", async (req: AuthedRequest, res, next) => {
  * worldwide contact-list catalog (or just Nigeria) in the background; poll
  * GET /pitch-targets/rescan for progress. This is where the ~10,000 companies come from.
  */
-pitchRouter.post("/rescan", async (req: AuthedRequest, res, next) => {
+pitchRouter.post("/rescan", requireCatalogueManager, async (req: AuthedRequest, res, next) => {
   try {
     const body = z
       .object({
@@ -176,7 +176,7 @@ pitchRouter.get("/rescan", async (_req, res, next) => {
  * not reachable from every network (serverless egress included), so the catalog can
  * also be seeded from a machine that can read it; later runs load it from the table.
  */
-pitchRouter.post("/catalog", async (req: AuthedRequest, res, next) => {
+pitchRouter.post("/catalog", requireCatalogueManager, async (req: AuthedRequest, res, next) => {
   try {
     const body = z
       .object({
@@ -208,7 +208,7 @@ pitchRouter.post("/catalog", async (req: AuthedRequest, res, next) => {
  * Mirrors refreshContactList's shape, so a machine with a friendlier network can do
  * the walking (696 pages) and push the companies here in chunks.
  */
-pitchRouter.post("/import", async (req: AuthedRequest, res, next) => {
+pitchRouter.post("/import", requireCatalogueManager, async (req: AuthedRequest, res, next) => {
   try {
     const body = z
       .object({
@@ -255,7 +255,7 @@ pitchRouter.post("/import", async (req: AuthedRequest, res, next) => {
 });
 
 /** POST /pitch-targets/enrich {limit} - visit company sites and pick up published inboxes. */
-pitchRouter.post("/enrich", async (req: AuthedRequest, res, next) => {
+pitchRouter.post("/enrich", requireCatalogueManager, async (req: AuthedRequest, res, next) => {
   try {
     const body = z.object({ limit: z.number().int().positive().max(5000).optional() }).default({}).parse(req.body ?? {});
     const updated = await enrichEmails({ limit: body.limit ?? 500 });

@@ -1,15 +1,30 @@
 import path from "node:path";
+import { createHmac, randomBytes } from "node:crypto";
 
 /** Runtime configuration, every value is env-overridable, defaults suit local mode (§31.1). */
 const root = path.resolve(process.cwd());
 
+/** On the public internet, whatever MODE says: conveniences for local work must stay off here. */
+const hosted = !!process.env.VERCEL || process.env.MODE === "online";
+/**
+ * Used when a hosted deployment has no JWT_SECRET. This repository is public, so a
+ * constant would let anybody sign themselves in as anybody. The database URL is
+ * already secret and the same for every instance; without one, nothing outlives the
+ * process anyway.
+ */
+const derivedSecret = () => (process.env.DATABASE_URL ? createHmac("sha256", process.env.DATABASE_URL).update("jams-session-key").digest("hex") : randomBytes(32).toString("hex"));
+const jwtSecret = process.env.JWT_SECRET || (hosted ? derivedSecret() : "dev-secret-change-me");
+
 export const config = {
+  hosted,
   mode: (process.env.MODE ?? "local") as "local" | "online",
   port: process.env.PORT && process.env.PORT !== "0" ? Number(process.env.PORT) : 8000, // treat PORT=0 (sandbox default) as "use 8000"
   // serverless hosts (Vercel) have a read-only project dir, /tmp is the only writable place.
   // Set DATABASE_URL (Neon/Supabase) on Vercel instead for real persistence.
   dbPath: process.env.DB_PATH ?? (process.env.VERCEL ? "/tmp/jams.db" : path.join(root, "data", "jams.db")),
-  jwtSecret: process.env.JWT_SECRET ?? "dev-secret-change-me",
+  jwtSecret,
+  /** encrypts stored mailbox passwords; set it once and keep it, or they have to be entered again */
+  dataKey: process.env.DATA_KEY || jwtSecret,
   jwtAccessTtlSec: Number(process.env.JWT_ACCESS_TTL ?? 15 * 60),
   jwtRefreshTtlSec: Number(process.env.JWT_REFRESH_TTL ?? 30 * 24 * 3600),
   webOrigin: process.env.WEB_ORIGIN ?? "*",

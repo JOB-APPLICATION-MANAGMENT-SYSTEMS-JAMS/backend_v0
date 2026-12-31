@@ -1,4 +1,5 @@
 /** Ingestion pipeline types (§34.1). */
+import { decodeEntities } from "../lib/text";
 
 export interface RawPosting {
   source: string;
@@ -51,8 +52,10 @@ export function inferSeniority(title: string, text = ""): string | null {
   return null;
 }
 
-export function normalize(raw: RawPosting, now = new Date()): Omit<RawPosting, "source" | "external_id"> & { dedupe_key: string; first_seen_at: string } {
-  const text = raw.description ?? "";
+export function normalize(input: RawPosting, now = new Date()): Omit<RawPosting, "source" | "external_id"> & { dedupe_key: string; first_seen_at: string } {
+  const plain = <T,>(v: T): T => (typeof v === "string" ? (decodeEntities(v) as T & string) : v);
+  const raw = { ...input, title: plain(input.title), company: plain(input.company), location: plain(input.location) };
+  const text = plain(input.description ?? "");
   // feeds are loosely typed: Jobicy hands back objects where a string is declared,
   // and SQLite refuses to bind an object - coerce every scalar before it hits SQL
   const asText = (v: any): string | null =>

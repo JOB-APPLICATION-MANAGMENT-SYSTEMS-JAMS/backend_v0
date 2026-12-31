@@ -1,6 +1,8 @@
 import { all, get, run, parseJson } from "../core/db";
-import { AppError, notFound } from "../core/errors";
+import { AppError, notFound, validation } from "../core/errors";
+import { BlockedAddress, fetchPublic } from "../core/safe-fetch";
 import { newId, nowIso } from "../util/id";
+import { decodeEntities } from "../lib/text";
 import { extractKeywords } from "./scoring.service";
 import { profileSignals } from "./profile-signals";
 import { scorePosting } from "./scoring.service";
@@ -46,9 +48,9 @@ async function robotsAllows(url: string): Promise<boolean> {
   try {
     const u = new URL(url);
     const robotsUrl = `${u.origin}/robots.txt`;
-    const res = await fetch(robotsUrl, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(4000) });
-    if (!res.ok) return true;
-    const text = await res.text();
+    const res = await fetchPublic(robotsUrl, { headers: { "User-Agent": UA }, timeoutMs: 4000, maxBytes: 200_000 });
+    if (res.status !== 200) return true;
+    const text = res.text;
     const disallows = text
       .split(/\r?\n/)
       .filter((l) => l.toLowerCase().startsWith("disallow:"))
@@ -78,14 +80,12 @@ function fromJsonLd(html: string): any | null {
 }
 
 const stripTags = (html: string) =>
-  html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
+  decodeEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+  )
     .replace(/\s+/g, " ")
     .trim();
 
@@ -126,11 +126,12 @@ export async function previewCapture(userId: string, url: string, htmlText?: str
   if (!html) {
     if (!(await robotsAllows(url))) throw new AppError("FORBIDDEN", 403, "robots.txt disallows fetching this URL", "paste the posting text instead");
     try {
-      const res = await fetch(url, { headers: { "User-Agent": UA, Accept: "text/html" }, signal: AbortSignal.timeout(8000), redirect: "follow" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      html = await res.text();
+      const res = await fetchPublic(url, { headers: { "User-Agent": UA, Accept: "text/html" }, timeoutMs: 8000 });
+      if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status}`);
+      html = res.text;
     } catch (e: any) {
-      throw new AppError("SOURCE_DOWN", 502, "Could not fetch that URL", String(e.message ?? e));
+      if (e instanceof BlockedAddress) throw validation("That link does not lead to a public web page");
+      throw new AppError("SOURCE_DOWN", 502, "Could not open that link", "Paste the text of the posting instead");
     }
   }
 
@@ -139,7 +140,7 @@ export async function previewCapture(userId: string, url: string, htmlText?: str
   const pageTitle = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? "";
   const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1];
 
-  let title = ld?.title ?? ogTitle ?? pageTitle ?? url;
+  let title = decodeEntities(ld?.title ?? ogTitle ?? (pageTitle || url));
   title = title.split(/\s+[|–-]\s+/)[0].trim();
   let company = ld?.hiringOrganization?.name ?? guessCompany(title, url, html);
   const location = ld?.jobLocation?.address?.addressLocality ?? ld?.jobLocation?.address?.addressRegion ?? null;

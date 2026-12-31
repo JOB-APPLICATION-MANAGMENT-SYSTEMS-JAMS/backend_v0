@@ -1,7 +1,8 @@
 import { Router } from "express";
 import { ok } from "../core/envelope";
 import { authRouter } from "./auth";
-import { profileRouter, cvRouter, templateRouter, captureRouter, autofillRouter, companyRouter } from "./core";
+import { profileRouter, cvRouter, templateRouter, captureRouter, companyRouter } from "./core";
+import { autofillRouter } from "./autofill";
 import { jobRouter, searchRouter } from "./jobs";
 import { pitchRouter } from "./pitch";
 import { applicationRouter } from "./applications";
@@ -57,8 +58,15 @@ apiRouter.use("/companies", companyRouter);
 apiRouter.get("/pitch-targets/attachments/:id/download", async (req, res, next) => {
   try {
     const row = await getAttachment(String(req.params.id));
-    res.setHeader("Content-Type", row.content_type || "application/octet-stream");
-    res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(row.filename)}"`);
+    // Anybody can upload anything here, and the website serves it from its own address
+    // through the proxy. So a page opens in a sandbox (no scripts, no access to the
+    // site), PDFs and pictures open as they are, and everything else is a download.
+    const type = String(row.content_type || "application/octet-stream").toLowerCase().split(";")[0].trim();
+    const page = type === "text/html";
+    const viewable = page || type === "application/pdf" || type === "text/plain" || /^image\/(png|jpe?g|gif|webp)$/.test(type);
+    res.setHeader("Content-Type", page || type === "text/plain" ? `${type}; charset=utf-8` : viewable ? type : "application/octet-stream");
+    if (page) res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:");
+    res.setHeader("Content-Disposition", `${viewable ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(row.filename)}`);
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
     res.send(Buffer.from(row.content_b64, "base64"));
   } catch (e) {

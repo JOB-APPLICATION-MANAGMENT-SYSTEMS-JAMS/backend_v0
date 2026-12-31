@@ -1,0 +1,28 @@
+# Vercel deploys main by itself and reports back to GitHub. This asks the new deployment
+# whether it really works: reachable, on the real database, development doors shut.
+name: Live check
+
+on:
+  deployment_status:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  api:
+    if: github.event_name == 'workflow_dispatch' || (github.event.deployment_status.state == 'success' && endsWith(github.event.deployment.environment, 'backend-v0-3aeu'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      API: https://backend-v0-3aeu-omega.vercel.app/api/v1
+    steps:
+      - name: The API answers and uses Postgres
+        run: |
+          curl -fsS --retry 6 --retry-delay 5 --retry-all-errors --max-time 30 "$API/healthz" | tee health.json
+          jq -e '.data.status == "up" and .data.driver == "postgres"' health.json
+      - name: Nothing private is open
+        run: |
+          expect() { got=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$2"); echo "$2 -> $got"; test "$got" = "$1"; }
+          expect 404 "$API/auth/dev-token?email=nobody@example.com"
+          expect 401 "$API/profile"
+          expect 401 "$API/autofill/answers"

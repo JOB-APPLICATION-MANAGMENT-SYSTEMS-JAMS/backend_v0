@@ -506,10 +506,6 @@ export function estimateCvDoc(doc: CvDoc, design: CvDesign = {}): { pages: numbe
   return { pages: Math.max(1, Math.ceil(y / m.contentH)), usedPx: Math.round(y) };
 }
 
-export function estimateCvPages(c: any, p: any, design: CvDesign = {}): number {
-  return estimateCvDoc(buildCvDoc(c, p, design), design).pages;
-}
-
 /* ----------------------------- the document ------------------------------ */
 
 export type CvDocOptions = {

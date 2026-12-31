@@ -1,9 +1,8 @@
 import { all, get, run, parseJson, tx } from "../core/db";
-import { AppError, conflict, notFound, validation } from "../core/errors";
+import { AppError, notFound, validation } from "../core/errors";
 import { newId, nowIso } from "../util/id";
 import { config } from "../core/config";
 import { recordEffort } from "./streak.service";
-import { localDayIso } from "../util/date";
 
 export const STATUSES = ["saved", "applied", "viewed", "screen", "interview", "offer", "rejected", "ghosted", "withdrawn"] as const;
 export type Status = (typeof STATUSES)[number];

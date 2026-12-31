@@ -1,4 +1,4 @@
-import { expand, related, tokenize } from "../search/synonyms";
+import { expand, tokenize } from "../search/synonyms";
 
 export interface ScoreFactor {
   factor: string;
@@ -218,5 +218,3 @@ export function extractKeywords(text: string, limit = 18): string[] {
     .map(([t]) => t);
   return [...new Set([...techy, ...ranked])].slice(0, limit);
 }
-
-export { related };

@@ -1,5 +1,4 @@
 import { all, get, run, parseJson } from "../core/db";
-import { notFound } from "../core/errors";
 import { newId, nowIso } from "../util/id";
 
 export interface SkillInput {

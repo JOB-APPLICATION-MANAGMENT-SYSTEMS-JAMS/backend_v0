@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -42,14 +44,39 @@ const ENSURE_COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "pro_profiles", column: "specializations", ddl: "ALTER TABLE pro_profiles ADD COLUMN specializations TEXT NOT NULL DEFAULT '[]'" },
 ];
 
+/** The columns every screen filters by. Kept out of the DDL so that one that cannot be built never stops a boot. */
+const INDEXES = [
+  ["ix_users_verification", "users(verification_token)"],
+  ["ix_profiles_user", "profiles(user_id)"],
+  ["ix_skills_profile", "profile_skills(profile_id)"],
+  ["ix_experiences_profile", "profile_experiences(profile_id)"],
+  ["ix_education_profile", "profile_education(profile_id)"],
+  ["ix_cvs_user", "cvs(user_id)"],
+  ["ix_templates_user", "templates(user_id)"],
+  ["ix_companies_user", "companies(user_id)"],
+  ["ix_contacts_user", "contacts(user_id, company_id)"],
+  ["ix_outreach_user", "outreach_messages(user_id, state)"],
+  ["ix_outreach_tracking", "outreach_messages(tracking_token)"],
+  ["ix_mailboxes_user", "mailboxes(user_id)"],
+  ["ix_threads_user", "threads(user_id)"],
+  ["ix_messages_user", "email_messages(user_id)"],
+  ["ix_messages_thread", "email_messages(thread_id)"],
+].map(([name, on]) => `CREATE INDEX IF NOT EXISTS ${name} ON ${on}`);
+
+const ENTITIES = [["&#x2F;", "/"], ["&#x27;", "''"], ["&quot;", '"'], ["&gt;", ">"], ["&lt;", "<"], ["&amp;", "&"]];
+
 /** Idempotent statements for databases created before they existed. */
 const BOOT_SQL = [
+  ...INDEXES,
   // pre-existing databases: the old index was global (source, external_id), which
   // made the second account's ingest fail on UNIQUE while dedupe is per user
   "DROP INDEX IF EXISTS ux_postings_src_ext",
   "CREATE UNIQUE INDEX IF NOT EXISTS ux_postings_user_src_ext ON job_postings(user_id, source, external_id)",
   "CREATE INDEX IF NOT EXISTS ix_postings_email ON job_postings(contact_email)",
   "CREATE INDEX IF NOT EXISTS ix_pitch_sector ON pitch_targets(sector, email_derived)",
+  // postings saved before entities were decoded on the way in
+  `UPDATE job_postings SET ${["title", "company_name", "description"].map((c) => `${c} = ${ENTITIES.reduce((sql, [from, to]) => `REPLACE(${sql}, '${from}', '${to}')`, c)}`).join(", ")}`
+    + " WHERE title LIKE '%&#x%' OR title LIKE '%&amp;%' OR title LIKE '%&quot;%' OR description LIKE '%&#x%' OR description LIKE '%&quot;%'",
   // Demo copy used to be set with em dashes. The product voice is plain hyphens
   // now, and a database seeded before that change would keep rendering the old
   // titles, so normalise the demo rows once at boot (user-authored rows are left
@@ -60,27 +87,56 @@ const BOOT_SQL = [
     + " WHERE demo = 1 AND (title LIKE '%—%' OR host LIKE '%—%' OR venue LIKE '%—%' OR description LIKE '%—%')",
 ];
 
+/** Changes whenever the schema does, so a cold start can tell in one query that there is nothing to do. */
+const schemaVersion = () => createHash("sha256").update(JSON.stringify([SCHEMA_PG, ENSURE_COLUMNS, BOOT_SQL])).digest("hex").slice(0, 32);
+
+export async function migrate(pool: Pick<pg.Pool, "query" | "connect">): Promise<void> {
+  const version = schemaVersion();
+  const current = await pool.query("SELECT value FROM app_meta WHERE key = 'schema'").catch(() => null); // no table yet: a new database
+  if (current?.rows[0]?.value === version) return;
+
+  const client = await pool.connect();
+  /** one statement that may fail without undoing the rest */
+  const soft = async (label: string, sql: string) => {
+    await client.query("SAVEPOINT step");
+    try {
+      await client.query(sql);
+      await client.query("RELEASE SAVEPOINT step");
+    } catch (e) {
+      await client.query("ROLLBACK TO SAVEPOINT step");
+      console.warn(`[db] ${label}:`, (e as Error).message);
+    }
+  };
+  try {
+    await client.query("BEGIN");
+    // several instances can start at once; the others wait here and then find the work done
+    await client.query("SELECT pg_advisory_xact_lock(727411)");
+    await client.query(SCHEMA_PG);
+    for (const c of ENSURE_COLUMNS) await soft(`could not ensure ${c.table}.${c.column}`, c.ddl.replace(" ADD COLUMN ", " ADD COLUMN IF NOT EXISTS "));
+    for (const sql of BOOT_SQL) await soft("boot sql", sql);
+    await client.query("INSERT INTO app_meta (key, value) VALUES ('schema', $1) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [version]);
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 function getPool(): Promise<pg.Pool> {
   if (!pgPoolPromise) {
     pgPoolPromise = (async () => {
       const pool = new pg.Pool({
+        // `sslmode=require` in the URL turns TLS on, with the server's certificate checked
         connectionString: pgUrl,
-        max: 3,
+        max: Number(process.env.DB_POOL_MAX ?? 5),
         idleTimeoutMillis: 30_000,
         connectionTimeoutMillis: 15_000,
-        // Neon terminates idle connections and requires TLS; sslmode=require in the URL
-        ...(pgUrl?.includes("sslmode=require") ? { ssl: { rejectUnauthorized: false } } : {}),
       });
-      await pool.query(SCHEMA_PG); // idempotent CREATE IF NOT EXISTS, one round-trip per cold start
-      for (const c of ENSURE_COLUMNS) {
-        try {
-          const res = await pool.query(`SELECT 1 FROM information_schema.columns WHERE table_name = $1 AND column_name = $2`, [c.table, c.column]);
-          if (!res.rowCount) await pool.query(c.ddl);
-        } catch (e) {
-          console.warn(`[db] could not ensure ${c.table}.${c.column}:`, (e as Error).message);
-        }
-      }
-      for (const sql of BOOT_SQL) await pool.query(sql).catch((e) => console.warn("[db] boot sql:", (e as Error).message));
+      // an idle connection the server closed is replaced on the next query; unhandled, it would end the process
+      pool.on("error", (e) => console.warn("[db] idle connection:", e.message));
+      await migrate(pool);
       return pool;
     })();
     pgPoolPromise.catch(() => {
@@ -170,79 +226,81 @@ export function castRows<T>(result: pg.QueryResult): T[] {
   return result.rows as T[];
 }
 
+/** The connection of the transaction the current call chain is in, if any. */
+const inTx = new AsyncLocalStorage<pg.PoolClient | "sqlite">();
+/** Settles when the open sqlite transaction does: there is one connection, so everybody else waits. */
+let sqliteBusy: Promise<unknown> = Promise.resolve();
+
+async function query(sql: string, params: any[]): Promise<pg.QueryResult> {
+  const current = inTx.getStore();
+  const target = current && current !== "sqlite" ? current : await getPool();
+  return target.query(toPg(sql), norm(params));
+}
+
+async function sqlite(): Promise<DatabaseSync> {
+  const db = await getSqlite();
+  if (!inTx.getStore()) await sqliteBusy;
+  return db;
+}
+
 /** Positional-parameter SELECT returning every row. */
 export async function all<T = Row>(sql: string, ...params: any[]): Promise<T[]> {
-  if (driver === "postgres") {
-    const pool = await getPool();
-    return castRows<T>(await pool.query(toPg(sql), norm(params)));
-  }
-  return (await getSqlite()).prepare(sql).all(...norm(params)) as T[];
+  if (driver === "postgres") return castRows<T>(await query(sql, params));
+  return (await sqlite()).prepare(sql).all(...norm(params)) as T[];
 }
 
 /** Positional-parameter SELECT returning the first row or undefined. */
 export async function get<T = Row>(sql: string, ...params: any[]): Promise<T | undefined> {
-  if (driver === "postgres") {
-    const pool = await getPool();
-    const rows = castRows<T>(await pool.query(toPg(sql), norm(params)));
-    return rows[0];
-  }
-  return (await getSqlite()).prepare(sql).get(...norm(params)) as T | undefined;
+  if (driver === "postgres") return castRows<T>(await query(sql, params))[0];
+  return (await sqlite()).prepare(sql).get(...norm(params)) as T | undefined;
 }
 
 /** INSERT/UPDATE/DELETE, returns changes count. */
 export async function run(sql: string, ...params: any[]): Promise<number> {
-  if (driver === "postgres") {
-    const pool = await getPool();
-    return (await pool.query(toPg(sql), norm(params))).rowCount ?? 0;
-  }
-  const res = (await getSqlite()).prepare(sql).run(...norm(params));
-  return Number(res.changes);
+  if (driver === "postgres") return (await query(sql, params)).rowCount ?? 0;
+  return Number((await sqlite()).prepare(sql).run(...norm(params)).changes);
 }
 
-/** Execute many statements (DDL/seeds). */
-export async function exec(sql: string): Promise<void> {
-  if (driver === "postgres") {
-    await (await getPool()).query(sql);
-    return;
-  }
-  (await getSqlite()).exec(sql);
-}
-
-/** Run fn inside a transaction (sqlite: same connection; postgres: dedicated client). */
+/**
+ * Run fn inside a transaction. Every query `fn` makes, however deep, goes to the
+ * transaction's own connection; a transaction inside another joins it.
+ */
 export async function tx<T>(fn: () => T | Promise<T>): Promise<T> {
+  if (inTx.getStore()) return fn();
+
   if (driver === "postgres") {
-    const pool = await getPool();
-    const client = await pool.connect();
+    const client = await (await getPool()).connect();
     try {
       await client.query("BEGIN");
-      const out = await fn();
+      const out = await inTx.run(client, async () => fn());
       await client.query("COMMIT");
       return out;
     } catch (e) {
-      try {
-        await client.query("ROLLBACK");
-      } catch {
-        /* already rolled back */
-      }
+      await client.query("ROLLBACK").catch(() => {});
       throw e;
     } finally {
       client.release();
     }
   }
+
   const db = await getSqlite();
-  db.exec("BEGIN");
-  try {
-    const out = await fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (e) {
+  const turn = sqliteBusy.then(async () => {
+    db.exec("BEGIN");
     try {
-      db.exec("ROLLBACK");
-    } catch {
-      /* already rolled back */
+      const out = await inTx.run("sqlite", async () => fn());
+      db.exec("COMMIT");
+      return out;
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* already rolled back */
+      }
+      throw e;
     }
-    throw e;
-  }
+  });
+  sqliteBusy = turn.catch(() => {});
+  return turn;
 }
 
 export const parseJson = <T>(v: any, fallback: T): T => {

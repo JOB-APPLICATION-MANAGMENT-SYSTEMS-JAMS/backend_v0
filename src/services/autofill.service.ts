@@ -409,8 +409,8 @@ export async function matchFields(userId: string, host: string, fields: Detected
 }
 
 /** Confirmed fill → learned mapping (§35.2 “gets smarter” loop). */
-export function confirmMapping(userId: string, host: string, fieldSignature: string, profileKey: string) {
-  run(
+export async function confirmMapping(userId: string, host: string, fieldSignature: string, profileKey: string) {
+  await run(
     `INSERT INTO field_history (id, user_id, host, field_signature, profile_key, confirmed_at) VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(user_id, host, field_signature) DO UPDATE SET profile_key = excluded.profile_key, confirmed_at = excluded.confirmed_at`,
     newId(),

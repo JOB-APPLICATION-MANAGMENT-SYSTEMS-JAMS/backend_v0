@@ -1,7 +1,7 @@
-import { all, get, run, parseJson, tx } from "../core/db";
-import { notFound, validation } from "../core/errors";
+import { all, get, run, parseJson } from "../core/db";
+import { notFound } from "../core/errors";
 import { newId, nowIso } from "../util/id";
-import { getProfile, skillNames } from "./profile.service";
+import { getProfile } from "./profile.service";
 import { tokenize, expand } from "../search/synonyms";
 import { profileSignals } from "./profile-signals";
 import { scorePosting } from "./scoring.service";
@@ -598,5 +598,3 @@ export function mergeTemplate(body: string, vars: Record<string, any>): string {
     return String(v);
   });
 }
-
-export { tx };

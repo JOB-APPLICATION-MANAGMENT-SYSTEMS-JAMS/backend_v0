@@ -64,7 +64,7 @@ const personSchema = z.object({
   seniority: z.string().max(40).optional(),
   location: z.string().max(120).optional(),
   bio: z.string().max(1200).optional(),
-  links: z.record(z.string().max(300)).optional(),
+  links: z.record(z.string(), z.string().max(300)).optional(),
   offers: z.array(z.string().max(160)).max(12).optional(),
   looking_for: z.string().max(300).optional(),
   answers: z.array(z.object({ q: z.string().max(200), a: z.string().max(1200) })).max(10).optional(),

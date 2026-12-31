@@ -12,13 +12,6 @@ export interface Pagination {
   total_pages: number;
 }
 
-export const pagination = (page: number, pageSize: number, totalCount: number): Pagination => ({
-  page,
-  page_size: pageSize,
-  total_count: totalCount,
-  total_pages: Math.max(1, Math.ceil(totalCount / pageSize)),
-});
-
 export function ok<T>(res: Response, message: string, data: T, status = 200) {
   return res.status(status).json({ status: "success", status_code: status, message, data });
 }

@@ -7,8 +7,8 @@
  * `vercel.json` rewrites every path to this function and hands the handler the
  * original request path, so Express routing (`/`, `/api/v1/...`) works unchanged.
  *
- * The app is loaded lazily so a boot crash surfaces its real error (500 body +
- * console) instead of an opaque FUNCTION_INVOCATION_FAILED.
+ * The app is loaded lazily so a boot crash puts its real error in the logs instead
+ * of an opaque FUNCTION_INVOCATION_FAILED. The caller is told nothing about it.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 
@@ -39,7 +39,7 @@ export default async function serve(req: IncomingMessage, res: ServerResponse) {
   if (!handler) {
     res.statusCode = 500;
     res.setHeader("content-type", "text/plain; charset=utf-8");
-    res.end(`API boot failed:\n${bootReport}`);
+    res.end("JAMS is starting up. Try again in a moment.");
     return;
   }
   handler(req, res);

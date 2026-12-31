@@ -1,5 +1,27 @@
 # JAMS API
 
+Express 5 and TypeScript, on SQLite locally and Postgres when `DATABASE_URL` is set.
+
+```bash
+pnpm install
+pnpm dev        # http://localhost:8000/api/v1
+```
+
+## Settings for a deployment
+
+| Variable | Needed | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | yes | Postgres. Without it a serverless host loses everything between runs. |
+| `JWT_SECRET` | yes | Signs sessions; 32 or more random characters. Until it is set, a key is derived from `DATABASE_URL`. Changing it signs everybody out. |
+| `DATA_KEY` | advised | Encrypts stored mailbox passwords. Defaults to the session key, so set it before changing `JWT_SECRET`. |
+| `WEB_ORIGIN` | advised | Address of the website, comma-separated if several. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | advised | With `WEB_ORIGIN`, turns on email confirmation for new accounts. Without them new accounts are active at once. |
+| `ADMIN_EMAILS` | advised | Who may review credentials and change the shared company list. |
+| `DB_POOL_MAX` | no | Database connections per instance (5). |
+
+Being on Vercel, or `MODE=online`, switches off every development convenience, such as
+returning verification tokens.
+
 ## Higher As assessments
 
 Assessment question generation uses an OpenAI-compatible chat-completions API.

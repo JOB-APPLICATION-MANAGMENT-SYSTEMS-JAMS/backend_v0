@@ -8,6 +8,11 @@
  * in the whole file is the AUTOINCREMENT column (Postgres uses identity columns).
  */
 export const SCHEMA = `
+CREATE TABLE IF NOT EXISTS app_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS users (
   id              TEXT PRIMARY KEY,
   email           TEXT NOT NULL UNIQUE,
@@ -317,6 +322,36 @@ CREATE TABLE IF NOT EXISTS field_history (
   confirmed_at    TEXT NOT NULL,
   UNIQUE (user_id, host, field_signature)
 );
+
+-- answers the candidate approved after a fill. question_key is the normalised
+-- wording; intent lets the same answer serve a differently worded question
+CREATE TABLE IF NOT EXISTS autofill_answers (
+  id           TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  question_key TEXT NOT NULL,
+  intent       TEXT,
+  question     TEXT NOT NULL,
+  answer       TEXT NOT NULL,
+  host         TEXT,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  UNIQUE (user_id, question_key)
+);
+
+-- files a form asks for (resume, cover letter, transcript...), kept so the
+-- extension can attach them. base64 in TEXT for the same reason as pitch_attachments
+CREATE TABLE IF NOT EXISTS user_documents (
+  id           TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind         TEXT NOT NULL,
+  filename     TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size_bytes   INTEGER NOT NULL,
+  content_b64  TEXT NOT NULL,
+  is_default   INTEGER NOT NULL DEFAULT 1,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_documents_user ON user_documents(user_id, kind);
 
 CREATE TABLE IF NOT EXISTS job_runs (
   id         TEXT PRIMARY KEY,

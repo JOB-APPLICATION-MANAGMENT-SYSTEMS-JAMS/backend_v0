@@ -1,7 +1,7 @@
 import { all, get, run, parseJson } from "../core/db";
-import { notFound, validation } from "../core/errors";
+import { notFound } from "../core/errors";
 import { newId, nowIso } from "../util/id";
-import { scorePosting, extractKeywords, type ProfileSignals } from "./scoring.service";
+import { scorePosting } from "./scoring.service";
 import { profileSignals } from "./profile-signals";
 
 export interface SearchParams {
@@ -75,8 +75,6 @@ export async function searchJobs(userId: string, p: SearchParams) {
   }
 
   const baseWhere = [...where, ...excludeClauses].join(" AND ");
-  const total = (await get<{ n: number }>(`SELECT count(*) AS n FROM job_postings WHERE ${baseWhere}`, ...args))!.n;
-
   /**
    * Ranking: stored profile score, plus a Nigeria boost (Lagos/Abuja/Ogun/national
    * postings surface first, the product's search scope), plus a title-match bump
@@ -96,15 +94,14 @@ export async function searchJobs(userId: string, p: SearchParams) {
     }
     orderBy = `${expr} DESC NULLS LAST, posted_at DESC`;
   }
-  const rows = await all<any>(
-    `SELECT * FROM job_postings WHERE ${baseWhere} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-    ...args,
-    ...orderByArgs,
-    pageSize,
-    (page - 1) * pageSize
-  );
-
-  const votes = new Map((await all<any>("SELECT posting_id, vote FROM job_votes WHERE user_id = ?", userId)).map((r) => [r.posting_id, r.vote]));
+  const [rows, voteRows, facetRows] = await Promise.all([
+    all<any>(`SELECT * FROM job_postings WHERE ${baseWhere} ORDER BY ${orderBy} LIMIT ? OFFSET ?`, ...args, ...orderByArgs, pageSize, (page - 1) * pageSize),
+    all<any>("SELECT posting_id, vote FROM job_votes WHERE user_id = ?", userId),
+    // one row per combination instead of one per posting: thousands of postings stay a few dozen rows
+    all<any>(`SELECT source, remote, seniority, career_category, count(*) AS n FROM job_postings WHERE ${baseWhere} GROUP BY source, remote, seniority, career_category`, ...args),
+  ]);
+  const votes = new Map(voteRows.map((r) => [r.posting_id, r.vote]));
+  const total = facetRows.reduce((sum, r) => sum + r.n, 0);
 
   const items = rows.map((r) => {
     const appliedOrIgnored = ["applied", "ignore"].includes(votes.get(r.id) ?? "");
@@ -146,13 +143,13 @@ export async function searchJobs(userId: string, p: SearchParams) {
   });
 
   // facets computed on the filtered set (before pagination)
-  const facetRows = await all<any>(`SELECT source, remote, seniority, career_category FROM job_postings WHERE ${baseWhere}`, ...args);
   const facets = { source: {} as Record<string, number>, remote: {} as Record<string, number>, seniority: {} as Record<string, number>, category: {} as Record<string, number> };
+  const add = (counts: Record<string, number>, key: string, n: number) => (counts[key] = (counts[key] ?? 0) + n);
   for (const r of facetRows) {
-    facets.source[r.source] = (facets.source[r.source] ?? 0) + 1;
-    facets.remote[String(!!r.remote)] = (facets.remote[String(!!r.remote)] ?? 0) + 1;
-    if (r.seniority) facets.seniority[r.seniority] = (facets.seniority[r.seniority] ?? 0) + 1;
-    facets.category[r.career_category] = (facets.category[r.career_category] ?? 0) + 1;
+    add(facets.source, r.source, r.n);
+    add(facets.remote, String(!!r.remote), r.n);
+    if (r.seniority) add(facets.seniority, r.seniority, r.n);
+    add(facets.category, r.career_category, r.n);
   }
 
   return {
@@ -225,5 +222,3 @@ export async function deleteSavedSearch(userId: string, id: string) {
   if (!n) throw notFound("Saved search");
   return { deleted: true };
 }
-
-export { extractKeywords };

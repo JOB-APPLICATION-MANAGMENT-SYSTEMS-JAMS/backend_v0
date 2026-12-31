@@ -13,7 +13,7 @@
  * Every rewrite is a *suggestion*. Nothing is applied automatically - the editor
  * renders `del`/`ins` and the user keeps what is true.
  */
-import type { CvDoc, CvLine } from "./cv-document";
+import type { CvDoc } from "./cv-document";
 
 export type RedlineRule =
   | "weak-verb"
@@ -366,7 +366,6 @@ export function buildRedline({ doc, missingKeywords = [], max = 14 }: RedlineInp
 
   // Missing JD keywords are the only insertion that is about the target, not the prose.
   const anchor = firstProse ?? firstBody?.line ?? null;
-  const anchorSection = firstProse ? (doc.sections.find((s) => s.lines.some((l) => l.k === "prose" && l.text === firstProse))?.head ?? "Summary") : (firstBody?.section ?? "Experience");
   for (const kw of missingKeywords.slice(0, 3)) {
     if (edits.length >= max) break;
     const text = `add “${kw}” if it is genuinely true of your work`;
@@ -406,11 +405,4 @@ export function buildRedline({ doc, missingKeywords = [], max = 14 }: RedlineInp
       : "Nothing mechanical to strike: the wording is already tight.",
     by_rule,
   };
-}
-
-/** Flatten a doc's printable lines - used by the editor's outline and by tests. */
-export function docLines(doc: CvDoc): string[] {
-  return doc.sections.flatMap((s) =>
-    s.lines.flatMap((l: CvLine) => (l.k === "prose" ? [l.text] : l.k === "entry" ? l.body : l.items))
-  );
 }

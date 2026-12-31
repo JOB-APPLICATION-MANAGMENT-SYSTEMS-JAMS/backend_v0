@@ -9,6 +9,30 @@ import assert from "node:assert/strict";
 import { PGlite } from "@electric-sql/pglite";
 import { SCHEMA_PG } from "../src/db/schema";
 import { newId, nowIso } from "../src/util/id";
+import { migrate } from "../src/core/db";
+
+test("a database from an earlier release is brought up to date once, then left alone", async () => {
+  const db = new PGlite();
+  // as it stood before these columns and this table existed
+  await db.exec(SCHEMA_PG);
+  await db.exec("DROP TABLE app_meta; ALTER TABLE users DROP COLUMN role; ALTER TABLE cvs DROP COLUMN design");
+  const seen: string[] = [];
+  const query = async (sql: string, params?: unknown[]) => {
+    seen.push(sql);
+    return params?.length ? db.query(sql, params as any[]) : (await db.exec(sql)).at(-1);
+  };
+  const pool = { query, connect: async () => ({ query, release() {} }) } as any;
+
+  await migrate(pool);
+  const columns = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM information_schema.columns WHERE (table_name, column_name) IN (('users','role'), ('cvs','design'))");
+  assert.equal(columns.rows[0].n, 2);
+  const indexes = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_indexes WHERE indexname IN ('ix_cvs_user', 'ix_profiles_user', 'ix_messages_thread', 'ix_postings_email')");
+  assert.equal(indexes.rows[0].n, 4);
+
+  seen.length = 0;
+  await migrate(pool);
+  assert.equal(seen.length, 1, "a later cold start asks one question");
+});
 
 test("SCHEMA_PG applies and representative queries run on real Postgres", async () => {
   const db = new PGlite();

@@ -8,10 +8,9 @@ import { config } from "./core/config";
 export function createApp() {
   const app = express();
   app.disable("x-powered-by");
-  if (process.env.VERCEL && config.jwtSecret === "dev-secret-change-me") {
-    // anyone who reads this repo can forge tokens, say it where the deploy logs show it
-    console.warn("[jams] JWT_SECRET is not set, falling back to the well-known dev secret. Set JWT_SECRET on the deployment.");
-  }
+  // one proxy (the host's own) sits in front, so req.ip is the caller and not that proxy
+  app.set("trust proxy", config.hosted ? 1 : false);
+  if (config.hosted && !process.env.JWT_SECRET) console.warn("[jams] JWT_SECRET is not set; signing sessions with a key derived from DATABASE_URL. Set JWT_SECRET on the deployment.");
   app.use(
     cors({
       origin: config.webOrigin === "*" ? true : config.webOrigin.split(",").map((s) => s.trim()),

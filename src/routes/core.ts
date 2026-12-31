@@ -5,8 +5,6 @@ import { requireAuth, type AuthedRequest } from "../core/security";
 import * as profile from "../services/profile.service";
 import * as cv from "../services/cv.service";
 import * as captureSvc from "../services/capture.service";
-import * as autofill from "../services/autofill.service";
-import * as resumeImport from "../services/resume-import.service";
 import { rateLimit } from "../core/middleware";
 import * as net from "../services/network.service";
 import { get as dbGet } from "../core/db";
@@ -26,9 +24,9 @@ profileRouter.get("/", async (req: AuthedRequest, res, next) => {
 });
 
 const profileSchema = z.object({
-  identity: z.record(z.any()).optional(),
-  prefs: z.record(z.any()).optional(),
-  aliases: z.record(z.any()).optional(),
+  identity: z.record(z.string(), z.any()).optional(),
+  prefs: z.record(z.string(), z.any()).optional(),
+  aliases: z.record(z.string(), z.any()).optional(),
   skills: z.array(z.object({ name: z.string().min(1), level: z.string().nullish(), years: z.number().nullish(), is_top5: z.union([z.boolean(), z.number()]).optional() })).optional(),
   experiences: z
     .array(
@@ -111,8 +109,8 @@ const cvSchema = z.object({
   name: z.string().min(1),
   archetype: z.enum(["opening", "pitch"]).optional(),
   career_category: z.string().optional(),
-  targeting: z.record(z.any()).optional(),
-  blocks: z.array(z.record(z.any())).optional(),
+  targeting: z.record(z.string(), z.any()).optional(),
+  blocks: z.array(z.record(z.string(), z.any())).optional(),
   design: designSchema.optional(),
   template_id: z.string().nullish(),
 });
@@ -135,7 +133,7 @@ cvRouter.get("/:id", async (req: AuthedRequest, res, next) => {
 
 cvRouter.put("/:id", async (req: AuthedRequest, res, next) => {
   try {
-    const patch = cvSchema.partial().extend({ blocks: z.array(z.record(z.any())).optional() }).parse(req.body);
+    const patch = cvSchema.partial().extend({ blocks: z.array(z.record(z.string(), z.any())).optional() }).parse(req.body);
     ok(res, "CV updated", await cv.updateCV(req.userId!, String(req.params.id), patch as any));
   } catch (e) {
     next(e);
@@ -289,7 +287,11 @@ templateRouter.post("/", async (req: AuthedRequest, res, next) => {
 });
 templateRouter.put("/:id", async (req: AuthedRequest, res, next) => {
   try {
-    ok(res, "Template updated", await cv.updateTemplate(req.userId!, String(req.params.id), req.body));
+    const patch = z
+      .object({ kind: z.enum(["cv", "email"]), archetype: z.enum(["opening", "pitch"]), name: z.string().min(1), subject: z.string().nullable(), body: z.string(), variables: z.array(z.string()) })
+      .partial()
+      .parse(req.body);
+    ok(res, "Template updated", await cv.updateTemplate(req.userId!, String(req.params.id), patch as any));
   } catch (e) {
     next(e);
   }
@@ -303,14 +305,14 @@ templateRouter.delete("/:id", async (req: AuthedRequest, res, next) => {
 });
 templateRouter.post("/preview", (req: AuthedRequest, res, next) => {
   try {
-    const body = z.object({ body: z.string(), vars: z.record(z.any()).default({}) }).parse(req.body);
+    const body = z.object({ body: z.string(), vars: z.record(z.string(), z.any()).default({}) }).parse(req.body);
     ok(res, "Merged preview", { merged: cv.mergeTemplate(body.body, body.vars), variables: cv.extractVars(body.body) });
   } catch (e) {
     next(e);
   }
 });
 
-/* -------------------------- capture & autofill -------------------------- */
+/* -------------------------------- capture -------------------------------- */
 export const captureRouter = Router();
 captureRouter.use(requireAuth);
 const captureLimiter = rateLimit("capture", 60, 60 * 60_000);
@@ -347,55 +349,6 @@ captureRouter.post("/", captureLimiter, async (req: AuthedRequest, res, next) =>
       })
       .parse(req.body);
     ok(res, "Captured", await captureSvc.capture(req.userId!, body as any), 201);
-  } catch (e) {
-    next(e);
-  }
-});
-
-export const autofillRouter = Router();
-autofillRouter.use(requireAuth);
-
-autofillRouter.get("/schema", async (req: AuthedRequest, res, next) => {
-  try {
-    ok(res, "Autofill schema", await autofill.autofillSchema(req.userId!));
-  } catch (e) {
-    next(e);
-  }
-});
-
-autofillRouter.post("/match", async (req: AuthedRequest, res, next) => {
-  try {
-    const body = z
-      .object({
-        host: z.string().default("unknown"),
-        fields: z.array(z.object({ name: z.string().optional(), id: z.string().optional(), label: z.string().optional(), autocomplete: z.string().optional(), placeholder: z.string().optional(), type: z.string().optional(), section: z.string().optional() })),
-      })
-      .parse(req.body);
-    ok(res, "Field mappings", await autofill.matchFields(req.userId!, body.host, body.fields));
-  } catch (e) {
-    next(e);
-  }
-});
-
-autofillRouter.post("/confirm", (req: AuthedRequest, res, next) => {
-  try {
-    const body = z.object({ host: z.string(), field_signature: z.string(), profile_key: z.string() }).parse(req.body);
-    ok(res, "Mapping learned", autofill.confirmMapping(req.userId!, body.host, body.field_signature, body.profile_key));
-  } catch (e) {
-    next(e);
-  }
-});
-
-/** Resume upload → profile answers (§35): PDF/txt in, reviewed identity out. */
-autofillRouter.post("/parse-resume", async (req: AuthedRequest, res, next) => {
-  try {
-    const body = z
-      .object({
-        filename: z.string().min(1).max(200),
-        content_base64: z.string().min(1).max(6_000_000),
-      })
-      .parse(req.body);
-    ok(res, "Resume parsed", await resumeImport.parseResume(Buffer.from(body.content_base64, "base64"), body.filename));
   } catch (e) {
     next(e);
   }

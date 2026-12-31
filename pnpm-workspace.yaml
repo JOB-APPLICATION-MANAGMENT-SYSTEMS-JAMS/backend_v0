@@ -4,3 +4,8 @@ allowBuilds:
 # esbuild's postinstall must run there or the bundler binary is missing.
 onlyBuiltDependencies:
   - esbuild
+# patched versions of packages we only get through others (see `pnpm audit`)
+overrides:
+  body-parser: ^2.4.0
+  qs: ^6.17.2
+  semver: ^7.8.6

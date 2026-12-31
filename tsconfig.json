@@ -6,6 +6,7 @@
     "lib": ["ES2023", "DOM"],
     "types": ["node"],
     "strict": true,
+    "noUnusedLocals": true,
     "noUncheckedIndexedAccess": false,
     "esModuleInterop": true,
     "skipLibCheck": true,

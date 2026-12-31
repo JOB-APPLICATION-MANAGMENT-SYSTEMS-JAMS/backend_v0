@@ -21,6 +21,8 @@
  */
 import { all, get, run } from "../core/db";
 import { nowIso } from "../util/id";
+import { inBackground } from "../core/background";
+import { fetchPublic } from "../core/safe-fetch";
 
 export type ListSector =
   | "airline"
@@ -349,10 +351,10 @@ async function fetchText(url: string, timeout = 20_000, tries = 2): Promise<stri
   let lastErr: Error | null = null;
   for (let i = 0; i < tries; i++) {
     try {
-      const res = await fetch(url, { headers: UA, signal: AbortSignal.timeout(timeout) });
-      if (res.status === 406 || res.status === 403) throw new Error(`logcluster HTTP ${res.status} (${url})`);
-      if (!res.ok) throw new Error(`logcluster HTTP ${res.status} (${url})`);
-      return await res.text();
+      // company websites come from published lists, so the address is somebody else's choice
+      const res = await fetchPublic(url, { headers: UA, timeoutMs: timeout });
+      if (res.status < 200 || res.status >= 300) throw new Error(`logcluster HTTP ${res.status} (${url})`);
+      return res.text;
     } catch (e) {
       lastErr = e as Error;
       if (i < tries - 1) await new Promise((r) => setTimeout(r, 1200));
@@ -488,11 +490,14 @@ export interface RescanOptions {
 export function startRescan(opts: RescanOptions = {}): RescanState {
   if (rescanState.status === "running") return { ...rescanState };
   rescanState = { ...idleState(), status: "running", scope: opts.scope ?? "all", started_at: nowIso() };
-  void runRescan(opts).catch((e) => {
-    rescanState.status = "error";
-    rescanState.errors.push(String((e as Error).message ?? e));
-    rescanState.finished_at = nowIso();
-  });
+  inBackground(
+    "rescan",
+    runRescan(opts).catch((e) => {
+      rescanState.status = "error";
+      rescanState.errors.push(String((e as Error).message ?? e));
+      rescanState.finished_at = nowIso();
+    })
+  );
   return { ...rescanState };
 }
 

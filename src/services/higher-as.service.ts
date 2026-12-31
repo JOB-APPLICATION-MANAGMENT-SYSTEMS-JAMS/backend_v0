@@ -15,6 +15,7 @@
  * Contact details (phone, WhatsApp) never leave the server on a list or public
  * profile payload; they are returned only by `proContact`, which is authenticated.
  */
+import { isAdmin } from "../core/security";
 import { all, get, run, parseJson } from "../core/db";
 import { AppError, conflict, forbidden, notFound, validation } from "../core/errors";
 import { newId, nowIso } from "../util/id";
@@ -77,16 +78,6 @@ export function autoSummary(title: string, body: string, tags: string[], trade: 
   const tail = skills ? ` Focus: ${skills}.` : "";
   const text = `${label}. ${core}`.replace(/\.\./g, ".").trim();
   return `${text.slice(0, 220)}${text.length > 220 ? "…" : ""}${tail}`.slice(0, 320);
-}
-
-export function isAdmin(user: any): boolean {
-  if (!user) return false;
-  if (String(user.role ?? "member") === "admin") return true;
-  const list = String(process.env.ADMIN_EMAILS ?? "")
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  return list.includes(String(user.email ?? "").toLowerCase());
 }
 
 async function requireAdmin(userId: string) {

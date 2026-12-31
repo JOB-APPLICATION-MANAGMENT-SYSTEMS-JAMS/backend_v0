@@ -5,11 +5,14 @@ import { requireAuth, type AuthedRequest } from "../core/security";
 import * as jobs from "../services/job.service";
 import { platformSearches, suggestedQueries } from "../search/social";
 import { ingestAll, sourceHealth } from "../ingestion/ingest";
+import { inBackground } from "../core/background";
 import { rateLimit } from "../core/middleware";
 
 export const jobRouter = Router();
 jobRouter.use(requireAuth);
-const searchLimiter = rateLimit("search", 30, 60_000);
+const searchLimiter = rateLimit("search", 60, 60_000);
+/** one refresh asks every board, so it is not a button to hold down */
+const refreshLimiter = rateLimit("board-refresh", 12, 60 * 60_000);
 
 const toArray = (v: any): string[] | undefined => (v == null ? undefined : Array.isArray(v) ? v.map(String) : String(v).split(",").map((s) => s.trim()).filter(Boolean));
 
@@ -45,12 +48,14 @@ jobRouter.get("/sources", async (_req, res, next) => {
   }
 });
 
-jobRouter.post("/refresh", searchLimiter, async (req: AuthedRequest, res, next) => {
+jobRouter.post("/refresh", refreshLimiter, async (req: AuthedRequest, res, next) => {
   try {
     const body = z.object({ sources: z.array(z.string()).optional() }).default({}).parse(req.body ?? {});
     // fire-and-forget ingest; progress observable via /jobs/sources (§29.1 "workers do the slow things")
-    const run = ingestAll(req.userId!, { sources: body.sources });
-    run.then((r) => console.log(`[ingest] ok=${r.sources_ok.join(",") || "-"} failed=${r.sources_failed.map((f) => f.source).join(",") || "-"} inserted=${r.inserted}`)).catch((e) => console.error("[ingest]", e));
+    inBackground(
+      "ingest",
+      ingestAll(req.userId!, { sources: body.sources }).then((r) => console.log(`[ingest] ok=${r.sources_ok.join(",") || "-"} failed=${r.sources_failed.map((f) => f.source).join(",") || "-"} inserted=${r.inserted}`))
+    );
     ok(res, "Ingestion enqueued", { job_id: `ingest-${Date.now()}`, status: "queued" }, 202);
   } catch (e) {
     next(e);
@@ -113,7 +118,7 @@ searchRouter.get("/", async (req: AuthedRequest, res, next) => {
 });
 searchRouter.post("/", async (req: AuthedRequest, res, next) => {
   try {
-    const body = z.object({ name: z.string().min(1), params: z.record(z.any()).default({}) }).parse(req.body);
+    const body = z.object({ name: z.string().min(1), params: z.record(z.string(), z.any()).default({}) }).parse(req.body);
     ok(res, "Search saved", await jobs.saveSearch(req.userId!, body.name, body.params), 201);
   } catch (e) {
     next(e);

@@ -16,7 +16,7 @@ import { reconcileIdentity } from "./profile.service";
 export const publicBase = (): string =>
   process.env.PUBLIC_API_BASE ||
   process.env.API_BASE_URL ||
-  (process.env.VERCEL ? "https://backend-v0-3aeu-omega.vercel.app" : `http://localhost:${config.port}`);
+  (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : process.env.VERCEL ? "https://backend-v0-3aeu-omega.vercel.app" : `http://localhost:${config.port}`);
 
 export const attachmentUrl = (id: string): string => `${publicBase()}/api/v1/pitch-targets/attachments/${id}/download`;
 
@@ -63,8 +63,7 @@ const profileOf = (userId: string) => get<any>(`SELECT id FROM profiles WHERE us
 const childrenOf = async (userId: string, table: "profile_experiences" | "profile_education" | "profile_skills") => {
   const p = await profileOf(userId);
   if (!p) return [];
-  const order = table === "profile_skills" ? "sort_order" : "sort_order";
-  return all<any>(`SELECT * FROM ${table} WHERE profile_id = ? ORDER BY ${order}`, p.id);
+  return all<any>(`SELECT * FROM ${table} WHERE profile_id = ? ORDER BY sort_order`, p.id);
 };
 
 /**

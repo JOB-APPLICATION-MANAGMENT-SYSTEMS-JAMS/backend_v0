@@ -2,6 +2,8 @@ import { all, get, run, parseJson } from "../core/db";
 import { AppError, notFound, validation } from "../core/errors";
 import { newId, nowIso } from "../util/id";
 import { config, smtpReady } from "../core/config";
+import { open } from "../core/secret-box";
+import { assertPublicHost } from "../core/safe-fetch";
 import nodemailer from "nodemailer";
 import { mergeTemplate } from "./cv.service";
 import { reconcileIdentity } from "./profile.service";
@@ -169,6 +171,7 @@ export async function sendOutreach(userId: string, id: string, opts: { via?: "gm
       auth: { user: smtp.user, pass: smtp.pass },
     });
     try {
+      await assertPublicHost(smtp.host);
       await transport.sendMail({
         from: smtp.from,
         to,
@@ -214,7 +217,7 @@ async function smtpForUser(userId: string): Promise<{ host: string; port: number
   const mb = await get<any>("SELECT * FROM mailboxes WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 1", userId);
   if (!mb) return null;
   const cfg = parseJson<Record<string, any>>(mb.config, {});
-  const pass = cfg.app_password ?? cfg.smtp_pass ?? null;
+  const pass = open(cfg.app_password) ?? open(cfg.smtp_pass);
   if (!pass) return null;
   const host = cfg.smtp_host ?? "smtp.gmail.com";
   const port = Number(cfg.smtp_port ?? 465);
@@ -257,16 +260,6 @@ async function pitchContext(userId: string, app: any): Promise<{ category: strin
     : null;
   return { category: posting?.career_category ?? null, role: app.role_title ?? posting?.title ?? null };
 }
-
-const AUTO_SUBJECT = `Application: {{posting.role}}`;
-const AUTO_BODY = `Hello,
-
-I applied for {{posting.role}} and wanted to make sure my application reached a human directly.
-
-I am a software engineer focused on typed, well-tested product work: web apps, APIs and automation. My CV is attached; happy to walk through a relevant project on a short call.
-
-Thank you for your time,
-{{profile.first_name}} {{profile.last_name}}`;
 
 /**
  * One-click auto-apply (§25.4): send the application email directly when SMTP is

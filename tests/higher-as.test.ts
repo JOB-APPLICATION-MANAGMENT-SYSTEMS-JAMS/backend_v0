@@ -200,7 +200,6 @@ test("reviews: self-reviews refused, verified only against a confirmed job, edit
   const engId = engagement.json.data.id;
   const premature = await as(tokenOther)(`/higher-as/pros/${proId}/engagements`, { method: "POST", body: { title: "Cooling system rebuild, June" } });
   assert.equal(premature.status, 201, "another customer can record their own job with the same title");
-  const otherEngId = premature.json.data.id;
   const notConfirmed = await customer(`/higher-as/pros/${proId}/reviews`, {
     method: "POST",
     body: { rating: 5, body: "Great work on the cooling system.", engagement_id: engId },
