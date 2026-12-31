@@ -8,6 +8,9 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore: # big jumps are done by hand; security fixes still come through
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
   - package-ecosystem: github-actions
     directory: /
     schedule:

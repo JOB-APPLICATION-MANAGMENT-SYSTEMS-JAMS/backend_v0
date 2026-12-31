@@ -10,7 +10,7 @@ permissions: {}
 
 jobs:
   api:
-    if: github.event_name == 'workflow_dispatch' || (github.event.deployment_status.state == 'success' && endsWith(github.event.deployment.environment, 'backend-v0-3aeu'))
+    if: github.event_name == 'workflow_dispatch' || (github.event.deployment_status.state == 'success' && startsWith(github.event.deployment.environment, 'Production') && endsWith(github.event.deployment.environment, 'backend-v0-3aeu'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
